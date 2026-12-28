@@ -332,6 +332,7 @@ struct _GhMlsService {
   GhMlsKeyPackageState key_package;  /* of every format the account publishes */
   KeyPackageSlot kp[GH_MLS_KEY_PACKAGE_N_FORMATS];
   gboolean key_package_held;         /* a due replacement waits for invitations */
+  gboolean kp_reading;          /* readiness check on the SQL worker */
   gboolean key_package_recheck;      /* the formats changed during a round: look again */
   guint key_package_hold_timer;      /* GhClock source: look at the hold again */
   guint key_package_sweep_timer;     /* GhClock source: the next not_after */
@@ -8562,6 +8563,7 @@ typedef struct {
   gint64 join_cursor, join_floor;
   WelcomeHydration hydration;
   gboolean rotate_adopted, accept_verdict;
+  guint produced_formats;
   GError *join_error;
 } WelcomeResult;
 
@@ -8655,6 +8657,19 @@ snapshot_welcome_evidence(GhMlsService *self)
   for (guint i = 0; i < self->known_key_packages->len; i++)
     g_ptr_array_add(evidence, g_strdup(g_ptr_array_index(self->known_key_packages, i)));
   return evidence;
+}
+
+static const gchar *key_package_cursor_key(GhMlsKeyPackageFormat format);
+static gboolean key_package_produced(GhMlsService *self, GhMlsKeyPackageFormat format);
+
+static guint
+welcome_produced_formats(GhMlsService *self)
+{
+  guint formats = 0;
+  for (guint i = 0; i < GH_MLS_KEY_PACKAGE_N_FORMATS; i++)
+    if (key_package_produced(self, i))
+      formats |= 1u << i;
+  return formats;
 }
 
 static gboolean
@@ -8813,6 +8828,18 @@ persist_welcome_dm(GhStore *store, MarmotStorage *storage, Marmot *engine,
     (old_floor || gh_store_set_cursor(store, floor, "", made, &error)) &&
     gh_store_set_cursor(store, origin, "", ORIGIN_JOINED, &error) &&
     load_welcome_hydration(store, engine, storage, joined, gid_hex, evidence, &result->hydration, &error);
+  if (ready) {
+    MarmotKeyPackageProfile used = result->hydration.adopted
+      ? MARMOT_KEY_PACKAGE_PROFILE_ADOPTED : MARMOT_KEY_PACKAGE_PROFILE_MDK_0_8;
+    guint8 account[32];
+    if (nostr_hex2bin(account, gh_store_get_account_pubkey(store), sizeof account))
+      (void)marmot_key_package_last_used_profile(engine, account, &used);
+    result->rotate_adopted = used == MARMOT_KEY_PACKAGE_PROFILE_ADOPTED;
+    GhMlsKeyPackageFormat format = result->rotate_adopted ? GH_MLS_KEY_PACKAGE_FORMAT_ADOPTED
+                                                          : GH_MLS_KEY_PACKAGE_FORMAT_LEGACY;
+    if (result->produced_formats & (1u << format))
+      ready = gh_store_set_cursor(store, KEY_PACKAGE_CURSOR, key_package_cursor_key(format), 0, &error);
+  }
   if (!ready)
     gh_store_rollback(store);
   else
@@ -8825,12 +8852,6 @@ persist_welcome_dm(GhStore *store, MarmotStorage *storage, Marmot *engine,
   result->joined = joined;
   result->join_cursor = old_cursor ? old_cursor : made;
   result->join_floor = old_floor ? old_floor : made;
-  MarmotKeyPackageProfile used = result->hydration.adopted
-    ? MARMOT_KEY_PACKAGE_PROFILE_ADOPTED : MARMOT_KEY_PACKAGE_PROFILE_MDK_0_8;
-  guint8 account[32];
-  if (nostr_hex2bin(account, gh_store_get_account_pubkey(store), sizeof account))
-    (void)marmot_key_package_last_used_profile(engine, account, &used);
-  result->rotate_adopted = used == MARMOT_KEY_PACKAGE_PROFILE_ADOPTED;
 }
 
 typedef struct {
@@ -8867,6 +8888,16 @@ static void key_package_rotate(GhMlsService *self, gint format);
 static void key_package_maybe_publish(GhMlsService *self);
 
 static void
+welcome_rotation_committed(GhMlsService *self, WelcomeResult *result)
+{
+  GhMlsKeyPackageFormat format = result->rotate_adopted ? GH_MLS_KEY_PACKAGE_FORMAT_ADOPTED
+                                                        : GH_MLS_KEY_PACKAGE_FORMAT_LEGACY;
+  if ((result->produced_formats & (1u << format)) && key_package_produced(self, format))
+    self->kp[format].rotate = TRUE;
+  key_package_maybe_publish(self);
+}
+
+static void
 welcome_write_done(gpointer data, const GError *error)
 {
   WelcomeAdmission *admission = data;
@@ -8880,9 +8911,7 @@ welcome_write_done(gpointer data, const GError *error)
       gboolean publish = admission->can_publish(admission->data) && !self->disposed;
       if (publish) {
         group_subscribe(group);
-        g_auto(GhStoreGtkAllowance) legacy = gh_store_gtk_allow(self->store, GH_STORE_GTK_MLS_ADMISSION);
-        key_package_rotate(self, result->rotate_adopted ? GH_MLS_KEY_PACKAGE_FORMAT_ADOPTED
-                                                        : GH_MLS_KEY_PACKAGE_FORMAT_LEGACY);
+        welcome_rotation_committed(self, result);
       }
       if (publish && admission->can_publish(admission->data) && !self->disposed)
         g_signal_emit(self, signals[SIGNAL_INVITES_CHANGED], 0);
@@ -8890,10 +8919,7 @@ welcome_write_done(gpointer data, const GError *error)
       if (result->join_error)
         g_message("Groundhog could not open a Marmot message request: %s", result->join_error->message);
       if (result->accept_verdict) {
-        {
-          g_auto(GhStoreGtkAllowance) legacy = gh_store_gtk_allow(self->store, GH_STORE_GTK_MLS_ADMISSION);
-          key_package_maybe_publish(self);
-        }
+        key_package_maybe_publish(self);
         g_signal_emit(self, signals[SIGNAL_INVITES_CHANGED], 0);
       }
       g_signal_emit(self, signals[SIGNAL_INVITE_RECEIVED], 0, id);
@@ -8950,6 +8976,7 @@ welcome_submit(gpointer data, const GhNip17Message *welcome, gboolean (*can_publ
   admission->config.allow_unproven_members = self->allow_unproven;
   admission->config.keep_first_add_permissive = upgrade_permissive();
   admission->result = result;
+  admission->result.produced_formats = welcome_produced_formats(self);
   admission->evidence = snapshot_welcome_evidence(self);
   admission->can_publish = can_publish;
   admission->done = done;
@@ -9053,16 +9080,15 @@ gh_mls_service_test_fail_invitation_listing(gboolean fail)
 #endif
 
 static InvitesPending
-invitations_pending(GhMlsService *self)
+invitations_pending(Marmot *engine, MarmotStorage *storage, gboolean fail_listing)
 {
   MarmotWelcome **welcomes = NULL;
   size_t n = 0;
   MarmotPagination page = marmot_pagination_default();
   page.limit = 1000;
-  drop_stale_error(self);
-  MarmotError listed = marmot_get_pending_welcomes(self->marmot, &page, &welcomes, &n);
-#ifdef GH_MLS_TEST_HOOKS
-  if (test_fail_invitation_listing && listed == MARMOT_OK) {
+  g_autoptr(GError) stale = gh_store_marmot_take_error(storage);
+  MarmotError listed = marmot_get_pending_welcomes(engine, &page, &welcomes, &n);
+  if (fail_listing && listed == MARMOT_OK) {
     for (size_t i = 0; i < n; i++)
       marmot_welcome_free(welcomes[i]);
     free(welcomes);
@@ -9070,9 +9096,9 @@ invitations_pending(GhMlsService *self)
     n = 0;
     listed = MARMOT_ERR_STORAGE;   /* as a storage that cannot be read */
   }
-#endif
   if (listed != MARMOT_OK) {
-    drop_stale_error(self);
+    g_clear_error(&stale);
+    stale = gh_store_marmot_take_error(storage);
     return INVITES_UNKNOWN;
   }
   gboolean pending = FALSE;
@@ -9238,8 +9264,7 @@ accept_invite_done(gpointer data, const GError *error)
     return;
   }
   group_subscribe(group);
-  key_package_rotate(self, result->rotate_adopted ? GH_MLS_KEY_PACKAGE_FORMAT_ADOPTED
-                                                  : GH_MLS_KEY_PACKAGE_FORMAT_LEGACY);
+  welcome_rotation_committed(self, result);
   g_signal_emit(self, signals[SIGNAL_INVITES_CHANGED], 0);
   g_task_return_pointer(accept->task, g_steal_pointer(&group), g_object_unref);
 }
@@ -9275,6 +9300,7 @@ gh_mls_service_accept_invite_async(GhMlsService *self, const gchar *wrapper_id,
   AcceptInvite *accept = g_new0(AcceptInvite, 1);
   accept->task = g_steal_pointer(&task);
   accept->generation = self->generation;
+  accept->result.produced_formats = welcome_produced_formats(self);
   accept->evidence = snapshot_welcome_evidence(self);
   memcpy(accept->result.wrapper, wrapper, sizeof wrapper);
   accept->config = marmot_config_default();
@@ -10254,7 +10280,7 @@ key_package_sweep_fired(gpointer data)
 /* The sweep runs again at the earliest not_after left, whether or not a
  * publish check comes (review L3: e.g. an account without write relays). */
 static void
-key_package_sweep_schedule(GhMlsService *self)
+key_package_schedule_expiry(GhMlsService *self, int64_t not_after)
 {
   if (self->key_package_sweep_timer) {
     gh_clock_source_remove(self->clock, self->key_package_sweep_timer);
@@ -10262,19 +10288,26 @@ key_package_sweep_schedule(GhMlsService *self)
   }
   if (self->disposed || self->generation == 0)
     return;
-  int64_t not_after = 0;
-  drop_stale_error(self);
-  if (marmot_key_package_next_expiry(self->marmot, self->account_key, &not_after) !=
-        MARMOT_OK) {
-    drop_stale_error(self);
-    return;
-  }
   if (not_after <= 0)
     return;
   gint64 wait_s = MAX((gint64)not_after - now_s(self), 0) + 1;
   self->key_package_sweep_timer =
     gh_clock_timeout_add(self->clock, (guint64)wait_s * 1000, key_package_sweep_fired, self,
                          NULL);
+}
+
+static void
+key_package_sweep_schedule(GhMlsService *self)
+{
+  int64_t not_after = 0;
+  if (!self->disposed && self->generation) {
+    drop_stale_error(self);
+    if (marmot_key_package_next_expiry(self->marmot, self->account_key, &not_after) != MARMOT_OK) {
+      drop_stale_error(self);
+      not_after = 0;
+    }
+  }
+  key_package_schedule_expiry(self, not_after);
 }
 
 /* Lifetime bound (foundation/key-packages.md): an expired KeyPackage's
@@ -10362,17 +10395,18 @@ typedef enum { HOLD_NO, HOLD_YES, HOLD_ENDED } HoldVerdict;
 
 static HoldVerdict
 key_package_hold_verdict(GhMlsService *self, GhMlsKeyPackageFormat format, gboolean pending,
-                         gint64 *deadline)
+                         const int64_t *prepared_expiry, gint64 *deadline)
 {
   if (!pending)
     return HOLD_NO;
-  int64_t expires = 0;
-  drop_stale_error(self);
-  if (marmot_key_package_next_expiry_for_profile(self->marmot, self->account_key,
-                                                 key_package_profile(format), &expires) !=
-      MARMOT_OK) {
+  int64_t expires = prepared_expiry ? *prepared_expiry : 0;
+  if (!prepared_expiry) {
     drop_stale_error(self);
-    expires = -1;   /* unknown: hold, bounded by the cap alone */
+    if (marmot_key_package_next_expiry_for_profile(self->marmot, self->account_key,
+                                                   key_package_profile(format), &expires) != MARMOT_OK) {
+      drop_stale_error(self);
+      expires = -1; /* unknown: hold, bounded by the cap alone */
+    }
   }
   if (expires == 0)   /* nothing of this format published to protect */
     return HOLD_NO;
@@ -11439,6 +11473,91 @@ key_package_withdraw(GhMlsService *self, const gchar *const *urls)
   free(raw);
 }
 
+typedef struct {
+  GWeakRef service;
+  GCancellable *cancel;
+  guint64 run;
+  MarmotConfig config;
+  guint formats;
+  guint8 account[32];
+  gboolean fail_listing;
+  gboolean pending;
+  gint64 last[GH_MLS_KEY_PACKAGE_N_FORMATS];
+  int64_t expires[GH_MLS_KEY_PACKAGE_N_FORMATS], next_expiry;
+} KeyPackageReadiness;
+
+static void key_package_publish_ready(GhMlsService *self, const KeyPackageReadiness *ready);
+
+static gboolean
+write_key_package_readiness(GhStore *store, gpointer data, GError **error)
+{
+  KeyPackageReadiness *ready = data;
+  if (g_cancellable_set_error_if_cancelled(ready->cancel, error))
+    return FALSE;
+  MarmotStorage *storage = NULL;
+  Marmot *engine = worker_marmot_new(store, &ready->config, &storage, error);
+  if (!engine)
+    return FALSE;
+  size_t deleted = 0;
+  MarmotError rc = marmot_key_package_sweep_expired(engine, ready->account, 0, &deleted);
+  if (rc != MARMOT_OK) {
+    GError *cause = gh_store_marmot_take_error(storage);
+    if (cause)
+      g_propagate_prefixed_error(error, cause, "Retiring expired KeyPackages: ");
+    else
+      g_set_error(error, GH_MLS_COMMIT_ERROR, rc, "Retiring expired KeyPackages: %s",
+                  marmot_error_string(rc));
+    marmot_free(engine);
+    return FALSE;
+  }
+  gboolean ok = TRUE;
+  for (guint f = 0; ok && f < GH_MLS_KEY_PACKAGE_N_FORMATS; f++) {
+    if (ready->formats & (1u << f))
+      ok = gh_store_get_cursor(store, KEY_PACKAGE_CURSOR, key_package_cursor_key(f), &ready->last[f],
+                                error);
+    if (marmot_key_package_next_expiry_for_profile(engine, ready->account, key_package_profile(f),
+                                                  &ready->expires[f]) != MARMOT_OK) {
+      g_autoptr(GError) cause = gh_store_marmot_take_error(storage);
+      ready->expires[f] = -1; /* unknown: retain the invitation hold */
+    }
+  }
+  if (marmot_key_package_next_expiry(engine, ready->account, &ready->next_expiry) != MARMOT_OK)
+    ready->next_expiry = 0;
+  ready->pending = invitations_pending(engine, storage, ready->fail_listing) != INVITES_NONE;
+  marmot_free(engine);
+  return ok && !g_cancellable_set_error_if_cancelled(ready->cancel, error);
+}
+
+static void
+key_package_readiness_done(gpointer data, const GError *error)
+{
+  KeyPackageReadiness *ready = data;
+  g_autoptr(GhMlsService) self = g_weak_ref_get(&ready->service);
+  if (!self || !running(self) || self->run != ready->run)
+    return;
+  self->kp_reading = FALSE;
+  if (error) {
+    g_message("Groundhog could not prepare KeyPackage maintenance: %s", error->message);
+    schedule_retry(self);
+    return;
+  }
+  if (self->key_package_recheck || ready->formats != welcome_produced_formats(self)) {
+    key_package_maybe_publish(self);
+    return;
+  }
+  key_package_schedule_expiry(self, ready->next_expiry);
+  key_package_publish_ready(self, ready);
+}
+
+static void
+key_package_readiness_free(gpointer data)
+{
+  KeyPackageReadiness *ready = data;
+  g_weak_ref_clear(&ready->service);
+  g_clear_object(&ready->cancel);
+  g_free(ready);
+}
+
 /* Publishes a format's new KeyPackage when none was published within the
  * lifetime, or the last one was spent. One round at a time: while either
  * format is being made or published, the next check waits for it. The
@@ -11464,11 +11583,44 @@ key_package_maybe_publish(GhMlsService *self)
     return;
   }
   self->key_package_recheck = FALSE;
+  if (gh_store_has_worker(self->store)) {
+    if (self->kp_reading) {
+      self->key_package_recheck = TRUE;
+      return;
+    }
+    KeyPackageReadiness *ready = g_new0(KeyPackageReadiness, 1);
+    g_weak_ref_init(&ready->service, self);
+    ready->cancel = self->cancellable ? g_object_ref(self->cancellable) : NULL;
+    ready->run = self->run;
+    ready->config = marmot_config_default();
+    ready->config.allow_unproven_members = self->allow_unproven;
+    ready->config.keep_first_add_permissive = upgrade_permissive();
+    ready->formats = welcome_produced_formats(self);
+    memcpy(ready->account, self->account_key, sizeof ready->account);
+#ifdef GH_MLS_TEST_HOOKS
+    ready->fail_listing = test_fail_invitation_listing;
+#endif
+    self->kp_reading = TRUE;
+    gh_store_submit_metadata(self->store, write_key_package_readiness, key_package_readiness_done,
+                             ready, key_package_readiness_free);
+    return;
+  }
+  key_package_publish_ready(self, NULL);
+}
+
+static void
+key_package_publish_ready(GhMlsService *self, const KeyPackageReadiness *ready)
+{
+  if (!running(self) || self->kp_migrating || key_package_any_busy(self)) {
+    self->key_package_recheck = TRUE;
+    return;
+  }
   key_package_deferred_load(self);
   key_package_repair_load(self);
   if (!key_package_deferred_persist(self))
     return;
-  key_package_sweep(self);
+  if (!ready)
+    key_package_sweep(self);
   g_auto(GStrv) urls = key_package_relays(self);
   if (!urls[0] && (!self->account_relays ||
                    !gh_account_relays_has_relay_list(self->account_relays))) {
@@ -11486,9 +11638,9 @@ key_package_maybe_publish(GhMlsService *self)
       g_clear_pointer(&self->kp[f].pending_json, g_free);
       continue;
     }
-    gint64 last = 0;
+    gint64 last = ready ? ready->last[f] : 0;
     g_autoptr(GError) error = NULL;
-    if (!gh_store_get_cursor(self->store, KEY_PACKAGE_CURSOR, key_package_cursor_key(f), &last,
+    if (!ready && !gh_store_get_cursor(self->store, KEY_PACKAGE_CURSOR, key_package_cursor_key(f), &last,
                              &error)) {
       g_message("Groundhog could not read the KeyPackage state: %s", error->message);
       return;
@@ -11505,13 +11657,15 @@ key_package_maybe_publish(GhMlsService *self)
     g_clear_pointer(&legacy_slot->withdraw_json, g_free);
     g_clear_pointer(&legacy_slot->withdraw_remaining, g_ptr_array_unref);
   } else {
-    int64_t legacy_expires = 0;
-    drop_stale_error(self);
-    if (marmot_key_package_next_expiry_for_profile(self->marmot, self->account_key,
-                                                   MARMOT_KEY_PACKAGE_PROFILE_MDK_0_8,
-                                                   &legacy_expires) != MARMOT_OK)
+    int64_t legacy_expires = ready ? ready->expires[GH_MLS_KEY_PACKAGE_FORMAT_LEGACY] : 0;
+    if (!ready) {
       drop_stale_error(self);
-    withdraw = legacy_expires != 0;
+      if (marmot_key_package_next_expiry_for_profile(self->marmot, self->account_key,
+                                                     MARMOT_KEY_PACKAGE_PROFILE_MDK_0_8,
+                                                     &legacy_expires) != MARMOT_OK)
+        drop_stale_error(self);
+    }
+    withdraw = legacy_expires > 0;
     any_due |= withdraw;
   }
   gboolean changed = self->kp_write_relays &&
@@ -11546,12 +11700,18 @@ key_package_maybe_publish(GhMlsService *self)
     key_package_set_state(self, GH_MLS_KEY_PACKAGE_NO_RELAYS);
     return;
   }
-  gboolean pending = invitations_pending(self) != INVITES_NONE;
+  gboolean fail_listing = FALSE;
+#ifdef GH_MLS_TEST_HOOKS
+  fail_listing = test_fail_invitation_listing;
+#endif
+  gboolean pending = ready ? ready->pending :
+    invitations_pending(self->marmot, self->storage, fail_listing) != INVITES_NONE;
   gboolean deferred_held = FALSE;
   gint64 deferred_deadline = G_MAXINT64;
   if (self->kp[GH_MLS_KEY_PACKAGE_FORMAT_LEGACY].deferred_retire) {
     HoldVerdict verdict = key_package_hold_verdict(self, GH_MLS_KEY_PACKAGE_FORMAT_LEGACY,
-                                                   pending, &deferred_deadline);
+                                                   pending, ready ? &ready->expires[GH_MLS_KEY_PACKAGE_FORMAT_LEGACY] : NULL,
+                                                   &deferred_deadline);
     if (verdict == HOLD_YES)
       deferred_held = TRUE;
     else
@@ -11582,7 +11742,7 @@ key_package_maybe_publish(GhMlsService *self)
     if (!want || (!key_package_produced(self, f) && !(legacy && withdraw)))
       continue;
     gint64 deadline = 0;
-    switch (key_package_hold_verdict(self, f, pending, &deadline)) {
+    switch (key_package_hold_verdict(self, f, pending, ready ? &ready->expires[f] : NULL, &deadline)) {
     case HOLD_YES:
       slot->held = TRUE;
       wake = MIN(wake, deadline);
@@ -12228,6 +12388,7 @@ static void
 stop_activity(GhMlsService *self, gboolean account_changed)
 {
   self->run++;
+  self->kp_reading = FALSE;
   if (self->kp_reconcile_timer) {
     g_source_remove(self->kp_reconcile_timer);
     self->kp_reconcile_timer = 0;
