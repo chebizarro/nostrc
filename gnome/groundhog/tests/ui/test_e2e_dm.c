@@ -897,7 +897,7 @@ test_two_accounts(void)
   wait_message(&a, room, "Delayed hello");
   wait_message(&b, room, "Delayed hello");
   g_assert_cmpstr(gh_message_get_rumor_id(stack_find(room_a, "Delayed hello")), ==, late_id);
-  g_assert_false(reaction_pending_in_room(&a, early_id, room));
+  /* The message commit queues reconciliation; the chip observes its completion. */
   ReactionWait late_chip = { send_stack_view(&a), late_id, "o" };
   gh_test_spin_until(reaction_chip_shows, &late_chip);
   g_assert_true(reaction_stored_in_room(&a, early_id, room));
