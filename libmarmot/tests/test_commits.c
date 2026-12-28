@@ -2176,6 +2176,64 @@ test_unauthenticated_events_rejected(void)
     trio_clear(&t);
 }
 
+/* nostrc-q3tj: transports/nostr.md makes the fresh ephemeral kind:445 key a
+ * sender rule ("MUST NOT be the sender's Marmot account identity") and sets
+ * no receiver rule; MDK checks it only when sending.  The sender identity
+ * comes from the MLS layer, so an envelope signed with a member's account
+ * key is processed like any other (refusing it would drop a genuine message
+ * without undoing the public link it already made).  Pinned so that a
+ * change is a visible decision. */
+static char *
+resigned_by(const char *event_json, const uint8_t sk[32])
+{
+    NostrEvent *ev = nostr_event_new();
+    CHECK(ev && nostr_event_deserialize_compact(ev, event_json, NULL), "parse");
+    char *sk_hex = marmot_hex_encode(sk, 32);
+    CHECK(sk_hex && nostr_event_sign(ev, sk_hex) == 0 && nostr_event_check_signature(ev),
+          "sign with the account key");
+    free(sk_hex);
+    char *json = nostr_event_serialize_compact(ev);
+    nostr_event_free(ev);
+    CHECK(json, "serialize");
+    return json;
+}
+
+static void
+test_account_key_envelope_processed(void)
+{
+    Trio t;
+    trio_init(&t);
+    char *hex = marmot_hex_encode(t.alice.pk, 32);
+    CHECK(hex, "hex");
+
+    char *msg = app_message(&t.alice, &t.gid, "account-signed");
+    char *own = resigned_by(msg, t.alice.sk);
+    CHECK(strstr(own, hex) != NULL, "the envelope names Alice's account key");
+    MarmotError err;
+    CHECK(deliver(&t.bob, own, &err, NULL) == MARMOT_RESULT_APPLICATION_MESSAGE &&
+          err == MARMOT_OK, "a message under the sender's account key: %d", err);
+    free(own);
+    free(msg);
+
+    /* Another member's account key (Bob's) on Alice's message: the same. */
+    msg = app_message(&t.alice, &t.gid, "signed by Bob's key");
+    char *other = resigned_by(msg, t.bob.sk);
+    CHECK(deliver(&t.charlie, other, &err, NULL) == MARMOT_RESULT_APPLICATION_MESSAGE &&
+          err == MARMOT_OK, "a message under another member's account key: %d", err);
+    free(other);
+    free(msg);
+
+    char *commit = rename_group(&t.alice, &t.gid, "Account-signed");
+    char *own_commit = resigned_by(commit, t.alice.sk);
+    expect_commit(&t.bob, own_commit, "a Commit under the committer's account key");
+    expect_commit(&t.charlie, commit, "Charlie follows");
+    free(own_commit);
+    free(commit);
+    free(hex);
+    expect_converged(t.all, 3, &t.gid, "Account-signed", t.epoch + 1);
+    trio_clear(&t);
+}
+
 /* The gift-wrap route: an unsigned kind:445 rumor (its seal authenticated
  * it) is processed by marmot_process_rumor_message(), with or without an
  * id; a declared id must still be canonical; the relay path refuses it. */
@@ -9132,6 +9190,7 @@ main(int argc, char **argv)
     RUN(test_duplicate_welcome_does_not_roll_back);
     RUN(test_unauthenticated_events_rejected);
     RUN(test_rumor_path_accepts_unsigned);
+    RUN(test_account_key_envelope_processed);
     RUN(test_late_messages_use_retained_parent);
     RUN(test_media_source_epoch_of_late_message);
     RUN(test_media_check_epoch_reconciles);

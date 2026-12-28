@@ -2192,7 +2192,11 @@ signature before decrypting it. libmarmot now does.
   persists in the same way.
 - **What the signature proves.** It is made by a fresh ephemeral key, so it
   authenticates only the envelope. Sender authenticity still comes from the
-  exporter-keyed NIP-44 layer and MLS.
+  exporter-keyed NIP-44 layer and MLS. "Never the account key" is a sender
+  rule (transports/nostr.md sets no receiver rule, and MDK checks it only on
+  send), so an envelope signed with a member's account key is processed like
+  any other: refusing it would drop a genuine message without undoing the
+  public link (nostrc-q3tj).
 - **Migration.**
   - Callers no longer need to verify kind:445 events themselves.
   - Callers that fed hand-built or unsigned events to

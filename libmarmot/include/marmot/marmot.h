@@ -1701,6 +1701,10 @@ MARMOT_API MarmotError marmot_save_created_message(Marmot *m,
  * delivered (the same NIP-01 id, in another envelope) is
  * MARMOT_RESULT_OWN_MESSAGE: a duplicate, not stored again.
  *
+ * The kind:445 pubkey is not checked against the members' account keys: a
+ * fresh ephemeral key is a sender rule (transports/nostr.md), and the
+ * sender is the MLS one (nostrc-q3tj).
+ *
  * MIP-03 messages require MLS PrivateMessage framing by default. The legacy
  * raw-JSON NIP-44 fallback is accepted only when
  * MarmotConfig.allow_legacy_raw_messages is enabled.
