@@ -2572,6 +2572,21 @@ gh_buzz_workspace_read_rows(GhBuzzWorkspace *self, const gchar *id)
 }
 
 void
+gh_buzz_workspace_read_rows_async(GhBuzzWorkspace *self, const gchar *id, GCancellable *cancel,
+                                 GAsyncReadyCallback callback, gpointer data)
+{
+  gh_buzz_read_state_rows_async(self->read_state, id, cancel, callback, data);
+}
+
+GPtrArray *
+gh_buzz_workspace_read_rows_finish(GhBuzzWorkspace *self, GAsyncResult *result, GError **error)
+{
+  g_return_val_if_fail(g_task_is_valid(result, self) &&
+    g_async_result_is_tagged(result, gh_buzz_read_state_rows_async), NULL);
+  return g_task_propagate_pointer(G_TASK(result), error);
+}
+
+void
 gh_buzz_workspace_mark_through(GhBuzzWorkspace *self, const gchar *id, const gchar *root,
                               const gchar *observed_anchor)
 {

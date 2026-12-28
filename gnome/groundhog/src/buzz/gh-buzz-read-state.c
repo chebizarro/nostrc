@@ -604,13 +604,87 @@ gh_buzz_read_state_live(GhBuzzReadState *s, const gchar *channel, guint kind)
   }
 }
 
+static gint64
+read_rows_room(GhBuzzReadState *s, const gchar *channel)
+{
+  if (!current(s) || (!s->cached && !g_hash_table_contains(s->available, channel)))
+    return 0;
+  return room_id(s, channel);
+}
+
 GPtrArray *
 gh_buzz_read_state_rows(GhBuzzReadState *s, const gchar *channel)
 {
-  if (!current(s) || (!s->cached && !g_hash_table_contains(s->available, channel)))
-    return NULL;
-  gint64 room = room_id(s, channel);
+  gint64 room = read_rows_room(s, channel);
   return room ? gh_store_buzz_list_read_rows(s->store, room, THREAD_ROWS, NULL, NULL) : NULL;
+}
+
+typedef struct {
+  GTask *task;
+  GhBuzzReadState *state; /* owned by the task's source Workspace; owner context only */
+  GCancellable *session;
+  gchar *channel;
+  gint64 room;
+  GPtrArray *rows;
+} RowsRead;
+
+static void
+rows_read_free(gpointer data)
+{
+  RowsRead *read = data;
+  g_clear_pointer(&read->rows, g_ptr_array_unref);
+  g_object_unref(read->session);
+  g_object_unref(read->task);
+  g_free(read->channel);
+  g_free(read);
+}
+
+static gboolean
+read_rows(GhStore *store, gpointer data, GError **error)
+{
+  RowsRead *read = data;
+  if (g_cancellable_set_error_if_cancelled(read->session, error) ||
+      g_cancellable_set_error_if_cancelled(g_task_get_cancellable(read->task), error))
+    return FALSE;
+  read->rows = gh_store_buzz_list_read_rows(store, read->room, THREAD_ROWS, NULL, error);
+  return read->rows != NULL;
+}
+
+static void
+rows_read_done(gpointer data, const GError *error)
+{
+  RowsRead *read = data;
+  if (g_task_return_error_if_cancelled(read->task))
+    return;
+  if (read->session != read->state->session || read_rows_room(read->state, read->channel) != read->room)
+    g_task_return_pointer(read->task, NULL, NULL);
+  else if (error)
+    g_task_return_error(read->task, g_error_copy(error));
+  else
+    g_task_return_pointer(read->task, g_steal_pointer(&read->rows), (GDestroyNotify)g_ptr_array_unref);
+}
+
+void
+gh_buzz_read_state_rows_async(GhBuzzReadState *s, const gchar *channel, GCancellable *cancel,
+                             GAsyncReadyCallback callback, gpointer data)
+{
+  g_autoptr(GTask) task = g_task_new(s->workspace, cancel, callback, data);
+  g_task_set_source_tag(task, gh_buzz_read_state_rows_async);
+  if (g_task_return_error_if_cancelled(task))
+    return;
+  gint64 room = read_rows_room(s, channel);
+  if (!room || !gh_store_has_worker(s->store)) {
+    GPtrArray *rows = room ? gh_store_buzz_list_read_rows(s->store, room, THREAD_ROWS, NULL, NULL) : NULL;
+    g_task_return_pointer(task, rows, (GDestroyNotify)g_ptr_array_unref);
+    return;
+  }
+  RowsRead *read = g_new0(RowsRead, 1);
+  read->task = g_steal_pointer(&task);
+  read->state = s;
+  read->session = g_object_ref(s->session);
+  read->channel = g_strdup(channel);
+  read->room = room;
+  gh_store_submit_read(s->store, read_rows, rows_read_done, read, rows_read_free);
 }
 
 void

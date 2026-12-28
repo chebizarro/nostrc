@@ -151,6 +151,9 @@ GhNip29Op *gh_buzz_workspace_save_edit_finish(GAsyncResult *, gchar **review_id,
 /* Server rows only; NULL means no verified projection. The local counter
  * is maintained independently. The array (including its rows) is owned. */
 GPtrArray *gh_buzz_workspace_read_rows(GhBuzzWorkspace *, const gchar *channel);
+void gh_buzz_workspace_read_rows_async(GhBuzzWorkspace *, const gchar *channel, GCancellable *,
+                                     GAsyncReadyCallback, gpointer);
+GPtrArray *gh_buzz_workspace_read_rows_finish(GhBuzzWorkspace *, GAsyncResult *, GError **);
 gboolean gh_buzz_workspace_read_sync_pending(GhBuzzWorkspace *);
 void gh_buzz_workspace_refresh_read_state(GhBuzzWorkspace *);
 void gh_buzz_workspace_mark_through(GhBuzzWorkspace *, const gchar *channel, const gchar *root,
