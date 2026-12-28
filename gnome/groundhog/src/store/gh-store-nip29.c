@@ -822,13 +822,14 @@ delegate_admit(gpointer data, GhMessage *message, const gchar *wrap_id,
 typedef struct {
   GhConversationAdmission *admission;
   GhStoreNip29 *delegate; /* owner context only */
-  sqlite3_int64 changes;
+  gboolean check_visible;
 } GroupAdmission;
 
 static gboolean
 run_admission(GhStore *store, gpointer data, GError **error)
 {
-  GhConversationAdmission *a = ((GroupAdmission *)data)->admission;
+  GroupAdmission *job = data;
+  GhConversationAdmission *a = job->admission;
   if (g_cancellable_set_error_if_cancelled(a->cancellable, error))
     return FALSE;
   if (gh_message_is_buzz(a->message) &&
@@ -848,23 +849,31 @@ run_admission(GhStore *store, gpointer data, GError **error)
       return FALSE;
     }
   }
-  return persist_admission(store, a->message, a->wrap_id, a->disposition, a->classifier,
+  gboolean ok = persist_admission(store, a->message, a->wrap_id, a->disposition, a->classifier,
                            &a->commit, error);
+  job->check_visible = ok && !a->commit.hidden;
+  return ok;
+}
+
+static gboolean
+check_admission(GhStore *store, gpointer data, GError **error)
+{
+  GroupAdmission *job = data;
+  GhConversationAdmission *a = job->admission;
+  return !job->check_visible ||
+    gh_store_revalidate_admission(store, GH_STORE_BACKEND_NIP29,
+      gh_message_get_room_id(a->message), gh_message_get_rumor_id(a->message),
+      a->commit.seq, &a->commit.hidden, &a->commit.unread, error);
 }
 
 static void
 finish_admission(gpointer data, const GError *error)
 {
   GroupAdmission *job = data;
-  GhConversationAdmission *a = job->admission;
-  GhStore *store = job->delegate->store;
-  g_autoptr(GError) validation = NULL;
-  if (!error && check_open(job->delegate, &validation) && !a->commit.hidden &&
-      job->changes != gh_store_get_change_count(store))
-    gh_store_revalidate_admission(store, GH_STORE_BACKEND_NIP29,
-      gh_message_get_room_id(a->message), gh_message_get_rumor_id(a->message),
-      a->commit.seq, &a->commit.hidden, &a->commit.unread, &validation);
-  gh_conversation_admission_done(a, error ? error : validation);
+  g_autoptr(GError) closed = NULL;
+  if (!error)
+    check_open(job->delegate, &closed);
+  gh_conversation_admission_done(job->admission, error ? error : closed);
 }
 
 static void
@@ -884,8 +893,9 @@ submit_admission(gpointer data, GhConversationAdmission *admission)
     return FALSE;
   GroupAdmission *job = g_new(GroupAdmission, 1);
   *job = (GroupAdmission){ admission, g_object_ref(self),
-    gh_store_get_change_count(self->store) };
-  gh_store_submit(self->store, run_admission, finish_admission, job, free_admission);
+    FALSE };
+  gh_store_submit_checked(self->store, run_admission, check_admission,
+                          finish_admission, job, free_admission);
   return TRUE;
 }
 

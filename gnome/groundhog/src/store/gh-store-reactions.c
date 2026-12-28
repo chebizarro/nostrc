@@ -251,7 +251,6 @@ gh_store_reactions_persist_deletion(GhStore *store, const gchar *rid, const gcha
 gboolean
 gh_store_reactions_publishable(GhStore *store, GhReaction *reaction, GError **error)
 {
-  g_auto(GhStoreGtkAllowance) legacy = gh_store_gtk_allow(store, GH_STORE_GTK_CONVERSATION_READS);
   sqlite3 *db = gh_store_get_db(store);
   sqlite3_stmt *stmt = NULL;
   int rc = sqlite3_prepare_v2(db,

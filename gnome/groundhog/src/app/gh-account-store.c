@@ -351,7 +351,9 @@ close_store(GhAccountStore *self, GhStore *store)
 {
   g_autofree gchar *account = g_strdup(gh_store_get_account_pubkey(store));
   {
-    g_auto(GhStoreGtkAllowance) legacy = gh_store_gtk_allow(store, GH_STORE_GTK_ACCOUNT_LIFECYCLE);
+    /* Account retirement only: inbox, sender and model are already detached.
+     * Closing releases the connection and its WAL after those users stop. */
+    g_auto(GhStoreGtkAllowance) retirement = gh_store_gtk_allow(store, GH_STORE_GTK_ACCOUNT_LIFECYCLE);
     gh_store_close(store);
   }
   g_signal_emit(self, signals[SIGNAL_STORE_CLOSED], 0, account);

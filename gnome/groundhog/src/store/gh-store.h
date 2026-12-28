@@ -261,6 +261,11 @@ void gh_store_submit(GhStore *store, GhStoreWorkFunc run, GhStoreWorkDone done,
                      gpointer data, GDestroyNotify destroy);
 /* Same FIFO, but for read-only jobs that neither acquire the writer lock
  * nor depend on a captured write-policy revision. */
+/* Like admission, but rechecks its durable result on the worker if the owner
+ * connection wrote after submission. The check is read-only and may run more
+ * than once if another owner write overtakes it. Completion remains ordered. */
+void gh_store_submit_checked(GhStore *, GhStoreWorkFunc run, GhStoreWorkFunc check,
+                             GhStoreWorkDone, gpointer, GDestroyNotify);
 void gh_store_submit_read(GhStore *store, GhStoreWorkFunc run, GhStoreWorkDone done,
                           gpointer data, GDestroyNotify destroy);
 /* A transactional write independent of captured message policy (seen/cursor metadata). */

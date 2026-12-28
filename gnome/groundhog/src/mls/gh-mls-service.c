@@ -3867,7 +3867,7 @@ typedef struct {
   gchar *id, *json, *url;
   MarmotConfig config;
   guint64 generation, epoch;
-  sqlite3_int64 changes;
+  gboolean recheck_started, check_visible;
   gint64 created_at;
   gboolean persisted;
   gboolean own_commit;
@@ -4387,6 +4387,21 @@ queue_refusal_clear(GhMlsGroup *group)
                            refusal_clear_free);
 }
 
+static gboolean
+check_mls_admission(GhStore *store, gpointer data, GError **error)
+{
+  MlsLiveRead *read = data;
+  GhConversationAdmission *a = read->admission;
+  if (!read->recheck_started) {
+    read->recheck_started = TRUE;
+    read->check_visible = read->persisted && a->message && !a->commit.hidden;
+  }
+  return !read->check_visible ||
+    gh_store_revalidate_admission(store, GH_STORE_BACKEND_MLS, read->id,
+      gh_message_get_rumor_id(a->message), a->commit.seq, &a->commit.hidden,
+      &a->commit.unread, error);
+}
+
 static void
 live_mls_read_done(gpointer data, const GError *error)
 {
@@ -4440,12 +4455,7 @@ live_mls_read_done(gpointer data, const GError *error)
     } else if (read->proposal) {
       project_worker_proposal(read, self);
     } else if (a->message) {
-      g_autoptr(GError) validation = NULL;
-      if (!a->commit.hidden && read->changes != gh_store_get_change_count(self->store))
-        gh_store_revalidate_admission(self->store, GH_STORE_BACKEND_MLS, read->id,
-          gh_message_get_rumor_id(a->message), a->commit.seq, &a->commit.hidden,
-          &a->commit.unread, &validation);
-      gh_conversation_admission_done(a, validation);
+      gh_conversation_admission_done(a, NULL);
     } else {
       if (read->reactions && read->reactions == self->reactions) {
         if (read->reaction)
@@ -4590,7 +4600,6 @@ submit_mls_read(GhMlsGroup *group, GhRelayScope *scope, const gchar *json,
   read->held = held;
   read->retry_before = group->retry_again;
   read->order_revision = group->order_revision;
-  read->changes = gh_store_get_change_count(self->store);
   read->config = marmot_config_default();
   read->config.allow_unproven_members = self->allow_unproven;
   read->config.keep_first_add_permissive = upgrade_permissive();
@@ -4600,7 +4609,8 @@ submit_mls_read(GhMlsGroup *group, GhRelayScope *scope, const gchar *json,
   read->admission->data = read;
   group->live_read = g_cancellable_new();
   read->admission->cancellable = g_object_ref(group->live_read);
-  gh_store_submit(self->store, write_live_mls_message, live_mls_read_done, read, mls_live_read_free);
+  gh_store_submit_checked(self->store, write_live_mls_message, check_mls_admission,
+                          live_mls_read_done, read, mls_live_read_free);
 }
 
 static gboolean

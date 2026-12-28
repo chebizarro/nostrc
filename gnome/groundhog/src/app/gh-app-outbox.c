@@ -393,14 +393,12 @@ nip17_reaction_sink(gpointer data, const GhNip17Message *message,
 
 typedef struct {
   GWeakRef model;
-  GhStore *owner;              /* only accessed on successful owner-context completion */
   GhReaction *reaction;
   gchar *wrap_id;
   gboolean (*can_publish)(gpointer);
   GhDmInboxWriteDone done;
   gpointer data;
-  gint64 changes;
-  gboolean publish;
+  gboolean publish, originally_publishable;
 } ReactionWrite;
 
 static gboolean
@@ -409,7 +407,25 @@ write_reaction(GhStore *store, gpointer data, GError **error)
   ReactionWrite *write = data;
   if (!write->reaction)
     return gh_store_seen_add(store, GH_STORE_SEEN_WRAP, write->wrap_id, error);
-  return gh_store_reactions_write_wrap(store, write->reaction, write->wrap_id, &write->publish, error);
+  gboolean ok = gh_store_reactions_write_wrap(store, write->reaction, write->wrap_id,
+                                                &write->publish, error);
+  write->originally_publishable = ok && write->publish;
+  return ok;
+}
+
+static gboolean
+check_reaction(GhStore *store, gpointer data, GError **error)
+{
+  ReactionWrite *write = data;
+  if (!write->originally_publishable)
+    return TRUE;
+  g_autoptr(GError) local = NULL;
+  write->publish = gh_store_reactions_publishable(store, write->reaction, &local);
+  if (local) {
+    g_propagate_error(error, g_steal_pointer(&local));
+    return FALSE;
+  }
+  return TRUE;
 }
 
 static void
@@ -417,12 +433,9 @@ reaction_write_done(gpointer data, const GError *error)
 {
   ReactionWrite *write = data;
   g_autoptr(GhReactionStore) model = g_weak_ref_get(&write->model);
-  g_autoptr(GError) validation = NULL;
-  if (!error && model && write->publish && write->can_publish(write->data) &&
-      (write->changes == gh_store_get_change_count(write->owner) ||
-       gh_store_reactions_publishable(write->owner, write->reaction, &validation)))
+  if (!error && model && write->publish && write->can_publish(write->data))
     gh_reaction_store_publish_committed(model, write->reaction);
-  write->done(error ? error : validation, write->data);
+  write->done(error, write->data);
 }
 
 static void
@@ -556,14 +569,13 @@ nip17_reaction_submit(gpointer data, const GhNip17Message *message,
   }
   ReactionWrite *write = g_new0(ReactionWrite, 1);
   g_weak_ref_init(&write->model, self->reactions);
-  write->owner = self->reaction_store;
   write->reaction = g_steal_pointer(&reaction);
   write->wrap_id = g_strdup(message->wrap_id);
   write->can_publish = can_publish;
   write->done = done;
   write->data = done_data;
-  write->changes = gh_store_get_change_count(write->owner);
-  gh_store_submit(self->reaction_store, write_reaction, reaction_write_done, write, reaction_write_free);
+  gh_store_submit_checked(self->reaction_store, write_reaction, check_reaction,
+                          reaction_write_done, write, reaction_write_free);
   return TRUE;
 }
 

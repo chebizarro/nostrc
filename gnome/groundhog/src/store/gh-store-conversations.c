@@ -499,30 +499,39 @@ delegate_admit(gpointer data, GhMessage *message, const gchar *wrap_id,
 typedef struct {
   GhConversationAdmission *admission;
   GhStoreConversations *delegate; /* owner context only; close clears its store */
-  sqlite3_int64 changes;
+  gboolean check_visible;
 } InboxAdmission;
 
 static gboolean
 run_admission(GhStore *store, gpointer data, GError **error)
 {
-  GhConversationAdmission *admission = ((InboxAdmission *)data)->admission;
-  return persist_admission(store, admission->message, admission->wrap_id,
+  InboxAdmission *job = data;
+  GhConversationAdmission *admission = job->admission;
+  gboolean ok = persist_admission(store, admission->message, admission->wrap_id,
                            admission->disposition, &admission->commit, error);
+  job->check_visible = ok && !admission->commit.hidden;
+  return ok;
+}
+
+static gboolean
+check_admission(GhStore *store, gpointer data, GError **error)
+{
+  InboxAdmission *job = data;
+  GhConversationAdmission *a = job->admission;
+  return !job->check_visible ||
+    gh_store_revalidate_admission(store, GH_STORE_BACKEND_NIP17,
+      gh_message_get_room_id(a->message), gh_message_get_rumor_id(a->message),
+      a->commit.seq, &a->commit.hidden, &a->commit.unread, error);
 }
 
 static void
 finish_admission(gpointer data, const GError *error)
 {
   InboxAdmission *job = data;
-  GhConversationAdmission *admission = job->admission;
-  GhStore *store = job->delegate->store;
-  g_autoptr(GError) validation = NULL;
-  if (!error && check_open(job->delegate, &validation) && !admission->commit.hidden &&
-      job->changes != gh_store_get_change_count(store))
-    gh_store_revalidate_admission(store, GH_STORE_BACKEND_NIP17,
-      gh_message_get_room_id(admission->message), gh_message_get_rumor_id(admission->message),
-      admission->commit.seq, &admission->commit.hidden, &admission->commit.unread, &validation);
-  gh_conversation_admission_done(admission, error ? error : validation);
+  g_autoptr(GError) closed = NULL;
+  if (!error)
+    check_open(job->delegate, &closed);
+  gh_conversation_admission_done(job->admission, error ? error : closed);
 }
 
 static void
@@ -542,8 +551,9 @@ submit_admission(gpointer data, GhConversationAdmission *admission)
     return FALSE;
   InboxAdmission *job = g_new(InboxAdmission, 1);
   *job = (InboxAdmission){ admission, g_object_ref(self),
-    gh_store_get_change_count(self->store) };
-  gh_store_submit(self->store, run_admission, finish_admission, job, inbox_admission_free);
+    FALSE };
+  gh_store_submit_checked(self->store, run_admission, check_admission,
+                          finish_admission, job, inbox_admission_free);
   return TRUE;
 }
 

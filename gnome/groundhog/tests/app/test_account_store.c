@@ -2037,6 +2037,90 @@ test_worker_policy_change_rolls_back(void)
   fixture_down(&f);
 }
 
+typedef struct {
+  GThread *owner;
+  guint checked;
+  gboolean published, drained;
+} RecheckWait;
+
+static gboolean
+checked_admission_write(GhStore *store, gpointer data, GError **error)
+{
+  RecheckWait *wait = data;
+  g_assert_true(g_thread_self() != wait->owner);
+  return gh_store_set_cursor(store, "check-admitted", "", 123, error);
+}
+
+static gboolean
+checked_admission_read(GhStore *store, gpointer data, GError **error)
+{
+  RecheckWait *wait = data;
+  g_assert_true(g_thread_self() != wait->owner);
+  gint64 admitted = 0, changed = 0;
+  if (!gh_store_get_cursor(store, "check-admitted", "", &admitted, error) ||
+      !gh_store_get_cursor(store, "owner-changed", "", &changed, error))
+    return FALSE;
+  g_assert_cmpint(admitted, ==, 123);
+  g_assert_cmpint(changed, ==, 456);
+  wait->checked++;
+  return TRUE;
+}
+
+static void
+checked_admission_done(gpointer data, const GError *error)
+{
+  RecheckWait *wait = data;
+  g_assert_no_error(error);
+  g_assert_cmpuint(wait->checked, ==, 1);
+  wait->published = TRUE;
+}
+
+static gboolean
+after_checked_admission(GhStore *store, gpointer data, GError **error)
+{
+  (void)store;
+  (void)error;
+  RecheckWait *wait = data;
+  g_assert_true(wait->published);
+  return TRUE;
+}
+
+static void
+recheck_drained(gpointer data, const GError *error)
+{
+  g_assert_no_error(error);
+  ((RecheckWait *)data)->drained = TRUE;
+}
+
+static gboolean
+recheck_done(gpointer data)
+{
+  return ((RecheckWait *)data)->drained;
+}
+
+static void
+test_worker_admission_recheck(void)
+{
+  Fixture f = { 0 };
+  fixture_up(&f, 2);
+  stack_up(&f);
+  g_assert_cmpint(settle(&f), ==, GH_ACCOUNT_STORE_OPEN);
+  GhStore *store = gh_account_store_get_store(f.store);
+  RecheckWait wait = { .owner = g_thread_self() };
+  g_autoptr(GError) error = NULL;
+  /* Hold the writer while submitting the admission so the owner change is
+   * guaranteed to come after its captured change count, without sleeping. */
+  g_assert_true(gh_store_begin(store, &error));
+  gh_store_submit_checked(store, checked_admission_write, checked_admission_read,
+                          checked_admission_done, &wait, NULL);
+  gh_store_submit_read(store, after_checked_admission, recheck_drained, &wait, NULL);
+  g_assert_true(gh_store_set_cursor(store, "owner-changed", "", 456, &error));
+  g_assert_true(gh_store_commit(store, &error));
+  g_assert_no_error(error);
+  gh_test_spin_until(recheck_done, &wait);
+  fixture_down(&f);
+}
+
 /* The memory-only inbox names its file like the store's directory (§3.2). */
 static void
 test_pseudonymous_names(void)
@@ -3809,6 +3893,8 @@ main(int argc, char **argv)
                        test_inbox_worker_deletion);
   g_test_add_data_func("/groundhog/account-store/worker-deletion-rollback", GINT_TO_POINTER(TRUE),
                        test_inbox_worker_deletion);
+  g_test_add_func("/groundhog/account-store/worker-admission-recheck",
+                  test_worker_admission_recheck);
   g_test_add_func("/groundhog/account-store/worker-policy-rollback", test_worker_policy_change_rolls_back);
   g_test_add_func("/groundhog/account-store/ephemeral-restart-refetches",
                   test_ephemeral_restart_refetches);
