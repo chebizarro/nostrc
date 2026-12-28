@@ -897,6 +897,21 @@ test_cancel_invitee_lookup(gconstpointer data)
   world_down(&w);
 }
 
+static int
+deny_owner_welcome_group_reads(void *data, int action, const char *table, const char *column,
+                               const char *db, const char *trigger)
+{
+  (void)column;
+  (void)db;
+  (void)trigger;
+  if (action == SQLITE_READ &&
+      (g_strcmp0(table, "mls_groups") == 0 || g_strcmp0(table, "mls_group_info") == 0)) {
+    ++*(guint *)data;
+    return SQLITE_DENY;
+  }
+  return SQLITE_OK;
+}
+
 static void
 test_network_flap_is_not_account_change(void)
 {
@@ -909,7 +924,15 @@ test_network_flap_is_not_account_change(void)
   GhMlsGroup *ga = create_group(alice, "Before network flap", (const guint[]){ BOB }, 1);
   enable_mls_receive_probe(alice);
   enable_mls_receive_probe(bob);
+  guint owner_reads = 0;
+  sqlite3 *owner = gh_store_get_db(bob->store);
+  g_assert_cmpint(sqlite3_set_authorizer(owner, deny_owner_welcome_group_reads, &owner_reads),
+                  ==, SQLITE_OK);
   GhMlsGroup *gb = join(bob, ALICE);
+  g_assert_cmpint(sqlite3_set_authorizer(owner, NULL, NULL), ==, SQLITE_OK);
+  g_assert_cmpuint(owner_reads, ==, 0);
+  g_assert_true(gh_mls_group_get_active(gb));
+  g_assert_cmpstr(gh_mls_group_get_name(gb), ==, "Before network flap");
   guint64 generation = gh_account_controller_get_generation(alice->accounts);
   w.g.hold_oks = TRUE;
   PendingWait tried = { ga, &w.g, w.g.events };

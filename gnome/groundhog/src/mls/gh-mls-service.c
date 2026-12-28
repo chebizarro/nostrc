@@ -1409,13 +1409,9 @@ group_is_dm(GhMlsGroup *group)
 
 /* The group's room in the model and its stored name. */
 static void
-group_list_room(GhMlsGroup *group)
+group_project_room(GhMlsGroup *group)
 {
   GhMlsService *self = group->service;
-  g_autoptr(GError) error = NULL;
-  if (!gh_store_mls_save_room(self->store, group->gid_hex, group->name ? group->name : "", NULL,
-                              &error))
-    g_message("Groundhog could not store an encrypted group's room: %s", error->message);
   if (account_matches_model(self)) {
     GhConversation *conv =
       gh_conversation_store_ensure_group(self->conversations, group->room_id, group->name);
@@ -1456,6 +1452,16 @@ group_list_room(GhMlsGroup *group)
     }
   }
 }
+static void
+group_list_room(GhMlsGroup *group)
+{
+  GhMlsService *self = group->service;
+  g_autoptr(GError) error = NULL;
+  if (!gh_store_mls_save_room(self->store, group->gid_hex, group->name ? group->name : "", NULL,
+                              &error))
+    g_message("Groundhog could not store an encrypted group's room: %s", error->message);
+  group_project_room(group);
+}
 
 /* ---- Member identities (nostrc-6ukh, W24 review H1/M1) ------------------------------------ */
 
@@ -1465,19 +1471,24 @@ static void verify_group(GhMlsGroup *group);
 #define MAX_KNOWN_KEY_PACKAGES 256
 
 static void
-device_save(GhMlsGroup *group, Device *device, GhStoreMlsMemberCheck check)
+device_save_to(GhStore *store, const gchar *group_id, Device *device, GhStoreMlsMemberCheck check)
 {
-  GhMlsService *self = group->service;
   GhStoreMlsMember record = {
     .check = check,
-    .checked_at = check == GH_STORE_MLS_MEMBER_UNCHECKED ? 0 : MAX(now_s(self), 0),
+    .checked_at = check == GH_STORE_MLS_MEMBER_UNCHECKED ? 0 : MAX(gh_clock_get_unix(gh_store_get_clock(store)), 0),
     .added_by = device->added_by,
   };
   g_autoptr(GError) error = NULL;
-  if (!gh_store_mls_member_save(self->store, group->gid_hex, device->account,
+  if (!gh_store_mls_member_save(store, group_id, device->account,
                                 device->signature_key, &record, &error))
     g_message("Groundhog could not store what it knows about a group member: %s",
               error->message);
+}
+
+static void
+device_save(GhMlsGroup *group, Device *device, GhStoreMlsMemberCheck check)
+{
+  device_save_to(group->service->store, group->gid_hex, device, check);
 }
 
 /* "unverified-members": accounts whose weakest device is not confirmed. */
@@ -1522,10 +1533,10 @@ device_at(GhMlsGroup *group, const gchar *account, guint32 leaf)
  * appears after the group was first read, and is no renewal, was added by
  * the Commit just applied (group->last_committer). */
 static Device *
-device_new(GhMlsGroup *group, const MarmotMemberIdentity *leaf, const gchar *account,
-           const gchar *signature_key, const Device *renewed_from)
+device_new(GhStore *store, const gchar *group_id, const MarmotMemberIdentity *leaf,
+           const gchar *account, const gchar *signature_key, const Device *renewed_from,
+           const gchar *last_committer)
 {
-  GhMlsService *self = group->service;
   Device *device = g_new0(Device, 1);
   device->account = g_strdup(account);
   device->signature_key = g_strdup(signature_key);
@@ -1537,7 +1548,7 @@ device_new(GhMlsGroup *group, const MarmotMemberIdentity *leaf, const gchar *acc
   GhStoreMlsMember record;
   gboolean found = FALSE;
   g_autoptr(GError) error = NULL;
-  if (!gh_store_mls_member_load(self->store, group->gid_hex, account, signature_key, &record,
+  if (!gh_store_mls_member_load(store, group_id, account, signature_key, &record,
                                 &found, &error))
     g_message("Groundhog could not read what it knows about a group member: %s",
               error->message);
@@ -1567,13 +1578,12 @@ device_new(GhMlsGroup *group, const MarmotMemberIdentity *leaf, const gchar *acc
   if (!device->added_by && renewed_from && renewed_from->added_by) {
     device->added_by = g_strdup(renewed_from->added_by);   /* still whoever added it */
     save = TRUE;
-  } else if (!device->added_by && !renewed_from && group->devices_loaded &&
-             lower_hex64(group->last_committer)) {
-    device->added_by = g_strdup(group->last_committer);
+  } else if (!device->added_by && !renewed_from && lower_hex64(last_committer)) {
+    device->added_by = g_strdup(last_committer);
     save = TRUE;
   }
   if (save)
-    device_save(group, device, check);
+    device_save_to(store, group_id, device, check);
   gh_store_mls_member_clear(&record);
   return device;
 }
@@ -1609,7 +1619,8 @@ refresh_devices_from(GhMlsGroup *group, const MarmotMemberIdentity *leaves, size
         leaves[i].leaf_index == group->last_committer_leaf &&
             g_strcmp0(account, group->last_committer) == 0
           ? device_at(group, account, leaves[i].leaf_index) : NULL;
-      device = device_new(group, &leaves[i], account, signature_key, renewed_from);
+      device = device_new(self->store, group->gid_hex, &leaves[i], account, signature_key,
+                          renewed_from, group->devices_loaded ? group->last_committer : NULL);
       changed = TRUE;
     }
     g_hash_table_replace(next, key, device);
@@ -1991,14 +2002,14 @@ strv_has(const gchar *const *strv, const gchar *s)
  * reach, they aged out, libmarmot no longer routes them, or (a rotation
  * back) they are the current routing again. Returns whether any changed. */
 static gboolean
-routing_prune(GhMlsGroup *group, const uint8_t (*previous)[32], size_t n_previous)
+routing_prune_addresses(GPtrArray *addresses, const gchar *current_id, GStrv relays,
+                        guint64 epoch, gint64 now, const uint8_t (*previous)[32], size_t n_previous)
 {
-  gint64 now = now_s(group->service);
   gboolean changed = FALSE;
-  for (guint i = group->addresses->len; i-- > 0;) {
-    Address *a = g_ptr_array_index(group->addresses, i);
-    gboolean current = g_str_equal(a->id, group->nostr_hex);
-    gboolean drop = group->epoch > a->epoch ||
+  for (guint i = addresses->len; i-- > 0;) {
+    Address *a = g_ptr_array_index(addresses, i);
+    gboolean current = g_str_equal(a->id, current_id);
+    gboolean drop = epoch > a->epoch ||
                     now - a->retired_at >= GH_MLS_SERVICE_ROUTING_RETAIN_S;
     if (!drop && !current) {
       gboolean routed = FALSE;
@@ -2011,7 +2022,7 @@ routing_prune(GhMlsGroup *group, const uint8_t (*previous)[32], size_t n_previou
     if (!drop && current) {
       GPtrArray *rest = g_ptr_array_new_with_free_func(g_free);
       for (guint k = 0; a->relays[k]; k++)
-        if (!strv_has((const gchar *const *)group->relays, a->relays[k]))
+        if (!strv_has((const gchar *const *)relays, a->relays[k]))
           g_ptr_array_add(rest, g_strdup(a->relays[k]));
       if (rest->len == 0) {
         drop = TRUE;
@@ -2025,10 +2036,18 @@ routing_prune(GhMlsGroup *group, const uint8_t (*previous)[32], size_t n_previou
         g_ptr_array_unref(rest);
     }
     if (drop) {
-      g_ptr_array_remove_index(group->addresses, i);
+      g_ptr_array_remove_index(addresses, i);
       changed = TRUE;
     }
   }
+  return changed;
+}
+
+static gboolean
+routing_prune(GhMlsGroup *group, const uint8_t (*previous)[32], size_t n_previous)
+{
+  gboolean changed = routing_prune_addresses(group->addresses, group->nostr_hex, group->relays,
+    group->epoch, now_s(group->service), previous, n_previous);
   if (changed)
     routing_save(group);
   return changed;
@@ -8407,14 +8426,236 @@ welcome_is_dm(const MarmotWelcome *welcome)
 }
 
 typedef struct {
+  GStrv members, relays;
+  GPtrArray *addresses;
+  GHashTable *devices;
+  gchar *refused;
+  guint refusal_cause, unsent;
+  gboolean adopted;
+} WelcomeHydration;
+
+static void
+welcome_hydration_clear(WelcomeHydration *hydration)
+{
+  g_strfreev(hydration->members);
+  g_strfreev(hydration->relays);
+  g_clear_pointer(&hydration->addresses, g_ptr_array_unref);
+  g_clear_pointer(&hydration->devices, g_hash_table_unref);
+  g_free(hydration->refused);
+}
+
+static gboolean
+load_welcome_hydration(GhStore *store, Marmot *engine, MarmotStorage *storage,
+                       const MarmotGroup *joined, const gchar *group_id, GPtrArray *evidence,
+                       WelcomeHydration *hydration, GError **error)
+{
+  const MarmotGroupId *gid = &joined->mls_group_id;
+  MarmotGroupProfile profile = MARMOT_GROUP_PROFILE_LEGACY;
+  MarmotError rc = marmot_get_group_profile(engine, gid, &profile);
+  if (rc != MARMOT_OK)
+    goto failure;
+  hydration->adopted = profile == MARMOT_GROUP_PROFILE_ADOPTED;
+  {
+    g_autofree gchar *earlier = NULL;
+    if (!gh_store_mls_routing_load(store, group_id, &earlier, error) ||
+        !gh_store_mls_refused_load(store, group_id, &hydration->refused,
+                                   &hydration->refusal_cause, error))
+      return FALSE;
+    hydration->addresses = g_ptr_array_new_with_free_func(address_free);
+    addresses_parse(hydration->addresses, earlier);
+  }
+  {
+    g_autoptr(GPtrArray) urls = g_ptr_array_new_with_free_func(g_free);
+    g_autofree gpointer previous_owned = NULL;
+    uint8_t (*previous)[32] = NULL;
+    size_t previous_count = 0;
+    if (hydration->adopted) {
+      uint8_t current[32];
+      char **signed_urls = NULL;
+      size_t count = 0;
+      rc = marmot_get_group_routing(engine, gid, current, &signed_urls, &count,
+                                      &previous, &previous_count);
+      previous_owned = previous;
+      if (rc != MARMOT_OK)
+        goto failure;
+      for (size_t k = 0; k < count; k++) {
+        if (signed_urls[k] && !g_ptr_array_find_with_equal_func(urls, signed_urls[k], g_str_equal, NULL))
+          g_ptr_array_add(urls, g_strdup(signed_urls[k]));
+        free(signed_urls[k]);
+      }
+      free(signed_urls);
+    } else {
+      MarmotGroupRelay *relays = NULL;
+      size_t count = 0;
+      rc = marmot_get_group_relay_urls(engine, gid, &relays, &count);
+      if (rc != MARMOT_OK)
+        goto failure;
+      for (size_t k = 0; k < count; k++) {
+        if (relays[k].relay_url &&
+            !g_ptr_array_find_with_equal_func(urls, relays[k].relay_url, g_str_equal, NULL))
+          g_ptr_array_add(urls, g_strdup(relays[k].relay_url));
+        free(relays[k].relay_url);
+        marmot_group_id_free(&relays[k].mls_group_id);
+      }
+      free(relays);
+    }
+    g_ptr_array_set_free_func(urls, NULL);
+    hydration->relays = sorted_strv(g_steal_pointer(&urls));
+    g_autofree gchar *current_id = to_hex(joined->nostr_group_id, 32);
+    if (routing_prune_addresses(hydration->addresses, current_id, hydration->relays,
+                                 joined->epoch, gh_clock_get_unix(gh_store_get_clock(store)),
+                                 (const uint8_t (*)[32])previous, previous_count)) {
+      g_autofree gchar *record = hydration->addresses->len ?
+        addresses_serialize(hydration->addresses) : NULL;
+      if (!gh_store_mls_routing_save(store, group_id, record, error))
+        return FALSE;
+    }
+  }
+  {
+    MarmotMemberIdentity *leaves = NULL;
+    size_t count = 0;
+    rc = marmot_get_group_member_identities(engine, gid, &leaves, &count);
+    if (rc != MARMOT_OK)
+      goto failure;
+    hydration->devices = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, device_free);
+    GPtrArray *members = g_ptr_array_new();
+    for (size_t k = 0; k < count; k++) {
+      g_autofree gchar *account = to_hex(leaves[k].account_pubkey, 32);
+      g_autofree gchar *signature = to_hex(leaves[k].signature_key, 32);
+      Device *device = device_new(store, group_id, &leaves[k], account, signature, NULL, NULL);
+      if (device->state == GH_MLS_MEMBER_UNVERIFIED && device_matches(device, evidence)) {
+        device->state = GH_MLS_MEMBER_VERIFIED;
+        device_save_to(store, group_id, device, GH_STORE_MLS_MEMBER_VERIFIED);
+      }
+      g_hash_table_replace(hydration->devices, g_strconcat(account, ":", signature, NULL), device);
+      if (!g_ptr_array_find_with_equal_func(members, account, g_str_equal, NULL))
+        g_ptr_array_add(members, g_strdup(account));
+    }
+    free(leaves);
+    hydration->members = sorted_strv(members);
+  }
+  {
+    MarmotUnsentWelcome *unsent = NULL;
+    size_t count = 0;
+    rc = marmot_get_unsent_welcomes(engine, gid, &unsent, &count);
+    if (rc != MARMOT_OK)
+      goto failure;
+    hydration->unsent = (guint)count;
+    marmot_unsent_welcomes_free(unsent, count);
+  }
+  return TRUE;
+
+failure:;
+  GError *cause = gh_store_marmot_take_error(storage);
+  if (cause)
+    g_propagate_prefixed_error(error, cause, "Reading the joined group: ");
+  else
+    g_set_error(error, GH_MLS_COMMIT_ERROR, rc, "Reading the joined group: %s", marmot_error_string(rc));
+  return FALSE;
+}
+
+typedef struct {
   guint8 wrapper[32];
   gboolean hidden, dm;
   MarmotError verdict;
   MarmotGroup *joined;
   gint64 join_cursor, join_floor;
+  WelcomeHydration hydration;
   gboolean rotate_adopted, accept_verdict;
   GError *join_error;
 } WelcomeResult;
+
+/* Publish the join snapshot without consulting the owner's store connection.
+ * This is separate from ensure_group(), which hydrates other startup groups. */
+static GhMlsGroup *
+project_welcome_group(GhMlsService *self, WelcomeResult *result)
+{
+  MarmotGroup *joined = result->joined;
+  WelcomeHydration *snapshot = &result->hydration;
+  GhMlsGroup *group = find_group(self, &joined->mls_group_id);
+  gboolean fresh = !group;
+  if (fresh)
+    group = group_new(self, &joined->mls_group_id);
+  g_autoptr(GhMlsGroup) hold = g_object_ref(group);
+  GObject *object = G_OBJECT(group);
+  g_object_freeze_notify(object);
+  g_autofree gchar *nostr_hex = to_hex(joined->nostr_group_id, 32);
+  g_strlcpy(group->nostr_hex, nostr_hex, sizeof group->nostr_hex);
+  const gchar *trimmed = joined->name;
+  while (trimmed && g_ascii_isspace(*trimmed))
+    trimmed++;
+  g_free(group->name);
+  group->name = g_strdup(trimmed && *trimmed ? joined->name : NULL);
+  g_free(group->description);
+  group->description = g_strdup(joined->description);
+  group->active = joined->state == MARMOT_GROUP_STATE_ACTIVE;
+  group->epoch = joined->epoch;
+  group->adopted = snapshot->adopted;
+  group->end = GH_MLS_GROUP_END_NONE;
+  group->removal_final = FALSE;
+  group->records_forgotten = FALSE;
+  group->leaving = FALSE;
+  group->pending_commit = FALSE;
+  group->leave_failure = GH_MLS_LEAVE_FAILURE_NONE;
+  group->unsent_welcomes = snapshot->unsent;
+  group->is_admin = joined->admin_count == 0;
+  g_clear_pointer(&group->removed_by, g_free);
+  GPtrArray *admins = g_ptr_array_new();
+  for (size_t k = 0; k < joined->admin_count; k++) {
+    gchar *admin = to_hex(joined->admin_pubkeys[k], 32);
+    group->is_admin |= g_str_equal(admin, self->account);
+    g_ptr_array_add(admins, admin);
+  }
+  g_strfreev(group->admins);
+  group->admins = sorted_strv(admins);
+  g_strfreev(group->members);
+  group->members = g_steal_pointer(&snapshot->members);
+  g_strfreev(group->relays);
+  group->relays = g_steal_pointer(&snapshot->relays);
+  g_ptr_array_unref(group->addresses);
+  group->addresses = g_steal_pointer(&snapshot->addresses);
+  g_strfreev(group->read_relays);
+  group->read_relays = read_relays_of(group);
+  g_hash_table_unref(group->devices);
+  group->devices = g_steal_pointer(&snapshot->devices);
+  group->devices_loaded = TRUE;
+  group->cursor = MAX(group->cursor, result->join_cursor);
+  if (!group->floor)
+    group->floor = result->join_floor;
+  project_refused(group, snapshot->refused,
+    snapshot->refusal_cause == 2 ? GH_MLS_REFUSAL_UNFOLLOWABLE :
+    snapshot->refusal_cause == 1 ? GH_MLS_REFUSAL_UNPROVEN : GH_MLS_REFUSAL_BROKEN_PROOF);
+  sync_unverified(group);
+  if (fresh)
+    g_ptr_array_add(self->groups, group);
+  else {
+    static const guint hydrated_props[] = { GROUP_PROP_NAME, GROUP_PROP_DESCRIPTION, GROUP_PROP_EPOCH,
+      GROUP_PROP_ACTIVE, GROUP_PROP_END, GROUP_PROP_REMOVED_BY, GROUP_PROP_IS_ADMIN,
+      GROUP_PROP_PENDING_COMMIT, GROUP_PROP_UNSENT_WELCOMES, GROUP_PROP_LEAVING, GROUP_PROP_LEAVE_FAILED };
+    for (guint k = 0; k < G_N_ELEMENTS(hydrated_props); k++)
+      g_object_notify_by_pspec(object, group_props[hydrated_props[k]]);
+  }
+  g_object_thaw_notify(object);
+  if (fresh)
+    g_list_model_items_changed(G_LIST_MODEL(self), self->groups->len - 1, 0, 1);
+  if (!self->disposed && account_matches_model(self)) {
+    group_project_room(group);
+    if (fresh)
+      g_signal_emit(self, signals[SIGNAL_GROUP_ADDED], 0, group);
+    else
+      g_signal_emit(group, group_signals[GROUP_SIGNAL_MEMBERS_CHANGED], 0);
+  }
+  return g_steal_pointer(&hold);
+}
+
+static GPtrArray *
+snapshot_welcome_evidence(GhMlsService *self)
+{
+  GPtrArray *evidence = g_ptr_array_new_with_free_func(g_free);
+  for (guint i = 0; i < self->known_key_packages->len; i++)
+    g_ptr_array_add(evidence, g_strdup(g_ptr_array_index(self->known_key_packages, i)));
+  return evidence;
+}
 
 static gboolean
 prepare_welcome(GhMlsService *self, const GhNip17Message *welcome, WelcomeResult *result,
@@ -8525,7 +8766,8 @@ welcome_sink(gpointer data, const GhNip17Message *welcome, const gchar *relay_ur
 /* Auto-joining a private DM is a second verdict: keep the invitation if
  * this savepoint fails, just as if the owner tried to accept after receive. */
 static void
-persist_welcome_dm(GhStore *store, MarmotStorage *storage, Marmot *engine, WelcomeResult *result)
+persist_welcome_dm(GhStore *store, MarmotStorage *storage, Marmot *engine,
+                   GPtrArray *evidence, WelcomeResult *result)
 {
   g_autoptr(GError) error = NULL;
   if (!gh_store_begin(store, &error)) {
@@ -8569,7 +8811,8 @@ persist_welcome_dm(GhStore *store, MarmotStorage *storage, Marmot *engine, Welco
   ready = ready && gh_store_set_cursor(store, welcome_scope, "", 0, &error) &&
     (old_cursor || gh_store_set_cursor(store, cursor, "", made, &error)) &&
     (old_floor || gh_store_set_cursor(store, floor, "", made, &error)) &&
-    gh_store_set_cursor(store, origin, "", ORIGIN_JOINED, &error);
+    gh_store_set_cursor(store, origin, "", ORIGIN_JOINED, &error) &&
+    load_welcome_hydration(store, engine, storage, joined, gid_hex, evidence, &result->hydration, &error);
   if (!ready)
     gh_store_rollback(store);
   else
@@ -8582,9 +8825,7 @@ persist_welcome_dm(GhStore *store, MarmotStorage *storage, Marmot *engine, Welco
   result->joined = joined;
   result->join_cursor = old_cursor ? old_cursor : made;
   result->join_floor = old_floor ? old_floor : made;
-  MarmotGroupProfile profile = MARMOT_GROUP_PROFILE_LEGACY;
-  (void)marmot_get_group_profile(engine, gid, &profile);
-  MarmotKeyPackageProfile used = profile == MARMOT_GROUP_PROFILE_ADOPTED
+  MarmotKeyPackageProfile used = result->hydration.adopted
     ? MARMOT_KEY_PACKAGE_PROFILE_ADOPTED : MARMOT_KEY_PACKAGE_PROFILE_MDK_0_8;
   guint8 account[32];
   if (nostr_hex2bin(account, gh_store_get_account_pubkey(store), sizeof account))
@@ -8599,6 +8840,7 @@ typedef struct {
   GhNip17Message message;
   MarmotConfig config;
   WelcomeResult result;
+  GPtrArray *evidence;
   gboolean (*can_publish)(gpointer);
   GhDmInboxWriteDone done;
   gpointer data;
@@ -8616,7 +8858,7 @@ write_welcome(GhStore *store, gpointer data, GError **error)
     return FALSE;
   gboolean ok = persist_welcome(store, storage, engine, &admission->message, &admission->result, error);
   if (ok && admission->result.verdict == MARMOT_OK && admission->result.dm)
-    persist_welcome_dm(store, storage, engine, &admission->result);
+    persist_welcome_dm(store, storage, engine, admission->evidence, &admission->result);
   marmot_free(engine);
   return ok;
 }
@@ -8634,23 +8876,13 @@ welcome_write_done(gpointer data, const GError *error)
       admission->can_publish(admission->data) && !result->hidden) {
     const gchar *id = admission->message.wrap_id;
     if (result->joined) {
-      gboolean publish;
-      {
+      g_autoptr(GhMlsGroup) group = project_welcome_group(self, result);
+      gboolean publish = admission->can_publish(admission->data) && !self->disposed;
+      if (publish) {
+        group_subscribe(group);
         g_auto(GhStoreGtkAllowance) legacy = gh_store_gtk_allow(self->store, GH_STORE_GTK_MLS_ADMISSION);
-        GhMlsGroup *group = ensure_group(self, &result->joined->mls_group_id);
-        publish = admission->can_publish(admission->data) && !self->disposed;
-        if (publish) {
-          if (group->cursor == 0)
-            group->cursor = result->join_cursor;
-          if (group->floor == 0)
-            group->floor = result->join_floor;
-          group_refresh(group);
-          if (group->active)
-            group_list_room(group);
-          group_subscribe(group);
-          key_package_rotate(self, result->rotate_adopted ? GH_MLS_KEY_PACKAGE_FORMAT_ADOPTED
-                                                          : GH_MLS_KEY_PACKAGE_FORMAT_LEGACY);
-        }
+        key_package_rotate(self, result->rotate_adopted ? GH_MLS_KEY_PACKAGE_FORMAT_ADOPTED
+                                                        : GH_MLS_KEY_PACKAGE_FORMAT_LEGACY);
       }
       if (publish && admission->can_publish(admission->data) && !self->disposed)
         g_signal_emit(self, signals[SIGNAL_INVITES_CHANGED], 0);
@@ -8688,6 +8920,8 @@ welcome_admission_free(gpointer data)
     g_free(admission->message.rumor_json);
   }
   marmot_group_free(admission->result.joined);
+  welcome_hydration_clear(&admission->result.hydration);
+  g_ptr_array_unref(admission->evidence);
   g_clear_error(&admission->result.join_error);
   g_free(admission);
 }
@@ -8716,6 +8950,7 @@ welcome_submit(gpointer data, const GhNip17Message *welcome, gboolean (*can_publ
   admission->config.allow_unproven_members = self->allow_unproven;
   admission->config.keep_first_add_permissive = upgrade_permissive();
   admission->result = result;
+  admission->evidence = snapshot_welcome_evidence(self);
   admission->can_publish = can_publish;
   admission->done = done;
   admission->data = done_data;
@@ -8937,6 +9172,7 @@ typedef struct {
   guint64 generation;
   MarmotConfig config;
   WelcomeResult result;
+  GPtrArray *evidence;
 } AcceptInvite;
 
 static gboolean
@@ -8949,7 +9185,7 @@ write_accept_invite(GhStore *store, gpointer data, GError **error)
   Marmot *engine = worker_marmot_new(store, &accept->config, &storage, error);
   if (!engine)
     return FALSE;
-  persist_welcome_dm(store, storage, engine, &accept->result);
+  persist_welcome_dm(store, storage, engine, accept->evidence, &accept->result);
   marmot_free(engine);
   /* A deliberate refusal can have a durable verdict even though the
    * operation reports failure to its caller. Finish the outer transaction. */
@@ -8961,6 +9197,8 @@ accept_invite_free(gpointer data)
 {
   AcceptInvite *accept = data;
   marmot_group_free(accept->result.joined);
+  welcome_hydration_clear(&accept->result.hydration);
+  g_ptr_array_unref(accept->evidence);
   g_clear_error(&accept->result.join_error);
   g_object_unref(accept->task);
   g_free(accept);
@@ -8993,25 +9231,17 @@ accept_invite_done(gpointer data, const GError *error)
                               "Could not save the joined group");
     return;
   }
-  GhMlsGroup *group = ensure_group(self, &result->joined->mls_group_id);
+  g_autoptr(GhMlsGroup) group = project_welcome_group(self, result);
   if (self->disposed || self->generation != accept->generation || !account_matches_model(self)) {
     g_task_return_new_error(accept->task, G_IO_ERROR, G_IO_ERROR_CANCELLED,
                             "The account changed before the invitation completed");
     return;
   }
-  g_autoptr(GhMlsGroup) hold = g_object_ref(group);
-  if (group->cursor == 0)
-    group->cursor = result->join_cursor;
-  if (group->floor == 0)
-    group->floor = result->join_floor;
-  group_refresh(group);
-  if (group->active)
-    group_list_room(group);
   group_subscribe(group);
   key_package_rotate(self, result->rotate_adopted ? GH_MLS_KEY_PACKAGE_FORMAT_ADOPTED
                                                   : GH_MLS_KEY_PACKAGE_FORMAT_LEGACY);
   g_signal_emit(self, signals[SIGNAL_INVITES_CHANGED], 0);
-  g_task_return_pointer(accept->task, g_steal_pointer(&hold), g_object_unref);
+  g_task_return_pointer(accept->task, g_steal_pointer(&group), g_object_unref);
 }
 
 void
@@ -9045,6 +9275,7 @@ gh_mls_service_accept_invite_async(GhMlsService *self, const gchar *wrapper_id,
   AcceptInvite *accept = g_new0(AcceptInvite, 1);
   accept->task = g_steal_pointer(&task);
   accept->generation = self->generation;
+  accept->evidence = snapshot_welcome_evidence(self);
   memcpy(accept->result.wrapper, wrapper, sizeof wrapper);
   accept->config = marmot_config_default();
   accept->config.allow_unproven_members = self->allow_unproven;
