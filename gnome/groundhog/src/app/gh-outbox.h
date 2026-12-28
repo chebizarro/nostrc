@@ -264,11 +264,9 @@ gboolean gh_outbox_cancel(GhOutbox *self, gint64 outbox_id, GError **error);
 /* Stops sending and deletes the message and its outbox rows (seen keys
  * stay, so a self-copy that comes back is not shown again). */
 gboolean gh_outbox_delete(GhOutbox *self, gint64 outbox_id, GError **error);
-/* Drops every message whose outbox entry is no longer in the store, as if
- * deleted: nothing more of it is sealed or published, and "item-removed" is
- * emitted. The expiry purge deletes a disappearing message's entry (its
- * rumor and wraps) when it expires (gh-expiry.h "purged"). */
-void gh_outbox_prune(GhOutbox *self);
+/* Stop sends whose message rows and linked outbox rows have already
+ * been deleted in a committed store transaction. Does not read the store. */
+void gh_outbox_drop_deleted(GhOutbox *self, const gchar *const *ids, guint n_ids);
 
 GhOutboxItem *gh_outbox_send_room_with_tags(GhOutbox *self, const gchar *const *recipients,
     const gchar *content, GPtrArray *tags, GError **error);

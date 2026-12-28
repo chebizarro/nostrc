@@ -42,9 +42,8 @@ void gh_app_outbox_set_social_lists(GhAppOutbox *self, GhSocialLists *lists);
 /* A GhAccountStoreOutboxFunc (gh-account-store.h): a new GhOutbox over
  * store; user_data is the GhAppOutbox. */
 GObject *gh_app_outbox_create(GhStore *store, gpointer user_data, GError **error);
-/* gh_outbox_prune() on a gh_app_outbox_create() object (NULL: nothing to
- * do): the expiry purge deleted entries of disappearing messages (G07). */
-void gh_app_outbox_prune(GObject *outbox);
+/* Retire sends for the committed deletions reported by the expiry purge. */
+void gh_app_outbox_drop_deleted(GObject *outbox, const gchar *const *ids);
 /* The conversation model that defines the directory's accepted contacts
  * (when the directory is the resolver); NULL detaches. */
 void gh_app_outbox_set_conversations(GhAppOutbox *self, GhConversationStore *conversations);

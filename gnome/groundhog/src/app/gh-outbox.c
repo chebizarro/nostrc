@@ -2497,23 +2497,27 @@ gh_outbox_cancel(GhOutbox *self, gint64 outbox_id, GError **error)
 }
 
 void
-gh_outbox_prune(GhOutbox *self)
+gh_outbox_drop_deleted(GhOutbox *self, const gchar *const *ids, guint n_ids)
 {
   g_return_if_fail(GH_IS_OUTBOX(self));
-  g_auto(GhStoreGtkAllowance) legacy = gh_store_gtk_allow(self->store, GH_STORE_GTK_OUTBOX_MAINTENANCE);
-  g_autoptr(GList) messages = g_hash_table_get_values(self->messages);
-  for (GList *l = messages; l; l = l->next)
-    msg_ref(l->data);
-  for (GList *l = messages; l; l = l->next) {
-    Msg *msg = l->data;
-    g_autoptr(GError) error = NULL;
-    g_autoptr(GhStoreOutboxEntry) entry = msg->dropped ? NULL
-      : gh_store_outbox_load(self->store, msg->entry->id, &error);
-    if (!msg->dropped && !entry && g_error_matches(error, GH_STORE_ERROR, GH_STORE_ERROR_NOT_FOUND))
-      msg_drop(msg);
+  if (!n_ids)
+    return;
+  g_autoptr(GHashTable) deleted = g_hash_table_new(g_str_hash, g_str_equal);
+  for (guint i = 0; i < n_ids; i++)
+    g_hash_table_add(deleted, (gpointer)ids[i]);
+  /* Snapshot references: cancelling may emit signals and change the table. */
+  g_autoptr(GPtrArray) drop = g_ptr_array_new_with_free_func((GDestroyNotify)msg_unref);
+  GHashTableIter iter;
+  gpointer value;
+  g_hash_table_iter_init(&iter, self->messages);
+  while (g_hash_table_iter_next(&iter, NULL, &value)) {
+    Msg *msg = value;
+    if (msg->entry->message_id > 0 && msg->item->rumor_id &&
+        g_hash_table_contains(deleted, msg->item->rumor_id))
+      g_ptr_array_add(drop, msg_ref(msg));
   }
-  for (GList *l = messages; l; l = l->next)
-    msg_unref(l->data);
+  for (guint i = 0; i < drop->len; i++)
+    msg_drop(drop->pdata[i]);
 }
 
 gboolean

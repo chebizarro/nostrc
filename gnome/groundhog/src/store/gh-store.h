@@ -236,7 +236,6 @@ typedef enum {
   GH_STORE_GTK_ACCOUNT_LIFECYCLE = 1, /* startup/retirement, outside admission */
   GH_STORE_GTK_HISTORY_PAGING,       /* pending history admission/paging */
   GH_STORE_GTK_CONVERSATION_READS,   /* pending open/scroll and projection reads */
-  GH_STORE_GTK_OUTBOX_MAINTENANCE,   /* legacy sender reconciliation */
 } GhStoreGtkPhase;
 typedef struct { GhStore *previous_store; GhStoreGtkPhase previous_phase; } GhStoreGtkAllowance;
 GhStoreGtkAllowance gh_store_gtk_allow(GhStore *store, GhStoreGtkPhase phase);

@@ -488,7 +488,8 @@ deletion_write_done(gpointer data, const GError *error)
       gh_store_conversations_publish_deletions(write->stored, write->room, write->deleted);
       g_autoptr(GObject) outbox = g_weak_ref_get(&write->outbox);
       if (outbox && write->can_publish(write->data))
-        gh_outbox_prune(GH_OUTBOX(outbox));
+        gh_outbox_drop_deleted(GH_OUTBOX(outbox), (const gchar *const *)write->deleted->pdata,
+                               write->deleted->len);
     }
   }
   write->done(error, write->data);
@@ -667,7 +668,7 @@ gh_app_outbox_delete_message(GhStoreConversations *stored, GObject *outbox,
   }
   if (!gh_store_conversations_delete_message(stored, room_id, rumor_id, NULL, NULL, error))
     return FALSE;
-  gh_outbox_prune(GH_OUTBOX(outbox));
+  gh_outbox_drop_deleted(GH_OUTBOX(outbox), (const gchar *const[]){ rumor_id }, 1);
   return TRUE;
 }
 
@@ -790,7 +791,7 @@ gh_app_outbox_honour_deletion(GhStoreConversations *stored, GObject *outbox,
                                              error))
     return FALSE;
   if (deleted && GH_IS_OUTBOX(outbox))
-    gh_outbox_prune(GH_OUTBOX(outbox));
+    gh_outbox_drop_deleted(GH_OUTBOX(outbox), (const gchar *const[]){ rumor_id }, 1);
   if (out_deleted)
     *out_deleted = deleted;
   return TRUE;
@@ -904,9 +905,9 @@ gh_app_outbox_get_nip29_group_list(GhAppOutbox *self)
 }
 
 void
-gh_app_outbox_prune(GObject *outbox)
+gh_app_outbox_drop_deleted(GObject *outbox, const gchar *const *ids)
 {
   g_return_if_fail(!outbox || GH_IS_OUTBOX(outbox));
-  if (outbox)
-    gh_outbox_prune(GH_OUTBOX(outbox));
+  if (outbox && ids)
+    gh_outbox_drop_deleted(GH_OUTBOX(outbox), ids, g_strv_length((gchar **)ids));
 }

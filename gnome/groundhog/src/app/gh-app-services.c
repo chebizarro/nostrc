@@ -1169,11 +1169,11 @@ expiry_purged(GhExpiry *expiry, const gchar *const *rumor_ids, guint n_outbox, g
 {
   GhAppServices *self = data;
   (void)expiry;
-  (void)rumor_ids;
 #if GROUNDHOG_HAVE_OUTBOX
   if (n_outbox > 0)
-    gh_app_outbox_prune(gh_account_store_get_outbox(self->account_store));
+    gh_app_outbox_drop_deleted(gh_account_store_get_outbox(self->account_store), rumor_ids);
 #else
+  (void)rumor_ids;
   (void)self;
   (void)n_outbox;
 #endif

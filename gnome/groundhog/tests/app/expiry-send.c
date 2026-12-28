@@ -570,8 +570,8 @@ on_purged(GhExpiry *expiry, const gchar *const *rumor_ids, guint n_outbox, gpoin
   for (guint i = 0; rumor_ids && rumor_ids[i]; i++)
     g_ptr_array_add(events->rumor_ids, g_strdup(rumor_ids[i]));
   events->n_outbox += n_outbox;
-  if (n_outbox > 0)
-    gh_outbox_prune(events->outbox);
+  if (n_outbox > 0 && rumor_ids)
+    gh_outbox_drop_deleted(events->outbox, rumor_ids, g_strv_length((gchar **)rumor_ids));
 }
 
 static gboolean
