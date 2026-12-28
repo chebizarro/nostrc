@@ -219,7 +219,7 @@ read_test_create_and_leave(void)
   wait_count(&f.relay.buzz_read_gets, 1);
   g_autoptr(GError) error = NULL;
   g_autofree gchar *id = NULL;
-  g_autoptr(GhNip29Op) create = gh_buzz_admin_create(workspace, "Read-state room", NULL, "stream",
+  g_autoptr(GhNip29Op) create = test_admin_create(workspace, "Read-state room", NULL, "stream",
     TRUE, FALSE, FALSE, &id, &error);
   g_assert_no_error(error);
   g_assert_nonnull(create);

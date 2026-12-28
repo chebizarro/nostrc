@@ -50,6 +50,8 @@ struct _GhNip29Op {
   /* Engine. */
   GCancellable *signing;      /* a signer request in flight */
   gboolean signer_pending;
+  enum { OP_WRITE_NONE, OP_WRITE_SEAL, OP_WRITE_OUTCOME, OP_WRITE_ROUND } writing;
+  gboolean round_waits_for_outcome;
   GhRelayPublish *publish;    /* this round's, while in flight */
   guint timer;
   gint64 timer_at;
@@ -392,6 +394,7 @@ op_refresh(GhNip29Op *op)
                       entry->state != GH_STORE_OUTBOX_NEEDS_ATTENTION);
   gint64 next = waiting ? entry->next_attempt_at : 0;
   gboolean can_retry = op->kind != GH_BUZZ_KIND_EDIT && !op->signing && !op->publish &&
+                       op->writing == OP_WRITE_NONE &&
                        (entry->state == GH_STORE_OUTBOX_NEEDS_ATTENTION || next > 0);
   gboolean changed = FALSE;
   g_object_freeze_notify(G_OBJECT(op));
@@ -442,6 +445,7 @@ op_stop(GhNip29Op *op)
     g_clear_object(&op->signing);
   }
   op->signer_pending = FALSE;
+  op->round_waits_for_outcome = FALSE;
   if (op->publish) {
     GhRelayPublish *publish = g_steal_pointer(&op->publish);
     gh_relay_publish_cancel(publish);
@@ -569,11 +573,18 @@ op_queue_eval(GhNip29Op *op)
   g_source_attach(op->idle, op->outbox->context);
 }
 
+static void persist_round(GhNip29Op *, GhStoreOutboxState, gint64 next, gboolean count,
+                          const gchar *reason);
+
 static void
 give_up(GhNip29Op *op, const gchar *reason)
 {
   op->manual = FALSE;
   op_cancel_timer(op);
+  if (gh_store_has_worker(op->outbox->store)) {
+    persist_round(op, GH_STORE_OUTBOX_NEEDS_ATTENTION, 0, FALSE, reason);
+    return;
+  }
   if (!op_persist(op, GH_STORE_OUTBOX_NEEDS_ATTENTION, 0, FALSE, reason) && !op->dropped) {
     /* Not durable, but this session must not keep trying. */
     op->entry->state = GH_STORE_OUTBOX_NEEDS_ATTENTION;
@@ -614,10 +625,97 @@ gh_nip29_outbox_access_changed(GhNip29Outbox *self, const gchar *url)
 
 /* ---- Signing and T-seal ---------------------------------------------------------- */
 
+typedef struct {
+  GhNip29Op *op;
+  gint64 id;
+  guint64 generation;
+  gchar *relay, *event_id, *json;
+  GhStoreOutboxEntry *entry;
+} SealWrite;
+
+static void
+seal_write_free(gpointer data)
+{
+  SealWrite *write = data;
+  g_object_unref(write->op);
+  g_free(write->relay);
+  g_free(write->event_id);
+  g_free(write->json);
+  if (write->entry)
+    gh_store_outbox_entry_free(write->entry);
+  g_free(write);
+}
+
+static gboolean
+write_seal(GhStore *store, gpointer data, GError **error)
+{
+  SealWrite *write = data;
+  const gchar *urls[] = { write->relay, NULL };
+  GhStoreSealedEvent event = { .role = GH_STORE_OUTBOX_ROLE_NIP29_EVENT,
+    .event_id = write->event_id, .event_json = write->json, .relay_urls = urls };
+  g_autoptr(GError) local = NULL;
+  if (!gh_store_seal(store, write->id, &event, 1, &local) &&
+      !g_error_matches(local, GH_STORE_ERROR, GH_STORE_ERROR_STATE)) {
+    g_propagate_error(error, g_steal_pointer(&local));
+    return FALSE;
+  }
+  write->entry = gh_store_outbox_load(store, write->id, error);
+  return write->entry != NULL;
+}
+
+static void
+worker_write_failed(GhNip29Op *op, const GError *error)
+{
+  if (g_error_matches(error, GH_STORE_ERROR, GH_STORE_ERROR_NOT_FOUND)) {
+    op_drop(op);
+  } else if (!g_error_matches(error, G_IO_ERROR, G_IO_ERROR_CANCELLED)) {
+    g_warning("Group outbox entry %" G_GINT64_FORMAT ": %s", op->entry->id, error->message);
+    op_schedule(op, now_unix(op->outbox) + STORE_RETRY_S);
+  }
+}
+
+static void
+seal_done(gpointer data, const GError *error)
+{
+  SealWrite *write = data;
+  GhNip29Op *op = write->op;
+  op->writing = OP_WRITE_NONE;
+  if (!op->outbox || op->dropped || op->entry->state == GH_STORE_OUTBOX_CANCELLED)
+    return;
+  if (error) {
+    if (g_error_matches(error, G_IO_ERROR, G_IO_ERROR_CANCELLED) ||
+        g_error_matches(error, GH_STORE_ERROR, GH_STORE_ERROR_NOT_FOUND))
+      worker_write_failed(op, error);
+    else {
+      g_warning("Group outbox seal failed: %s", error->message);
+      give_up(op, REASON_STORAGE);
+    }
+    return;
+  }
+  gh_store_outbox_entry_free(op->entry);
+  op->entry = g_steal_pointer(&write->entry);
+  if (op->outbox->generation == write->generation)
+    op_refresh(op);
+  if (op->outbox && !op->dropped && running(op->outbox))
+    op_queue_eval(op); /* recheck the current account and target before publishing */
+}
+
 static void
 store_signed(GhNip29Op *op, const gchar *signed_json)
 {
   GhNip29Outbox *self = op->outbox;
+  if (gh_store_has_worker(self->store)) {
+    SealWrite *write = g_new0(SealWrite, 1);
+    write->op = g_object_ref(op);
+    write->id = op->entry->id;
+    write->generation = self->generation;
+    write->relay = g_strdup(op->relay_url);
+    write->event_id = g_strdup(op->event_id);
+    write->json = g_strdup(signed_json);
+    op->writing = OP_WRITE_SEAL;
+    gh_store_submit_metadata(self->store, write_seal, seal_done, write, seal_write_free);
+    return;
+  }
   const gchar *urls[] = { op->relay_url, NULL };
   GhStoreSealedEvent event = {
     .role = GH_STORE_OUTBOX_ROLE_NIP29_EVENT,
@@ -702,9 +800,14 @@ static void
 start_sign(GhNip29Op *op)
 {
   GhNip29Outbox *self = op->outbox;
-  if (op->entry->state == GH_STORE_OUTBOX_QUEUED &&
-      !op_persist(op, GH_STORE_OUTBOX_SEALING, 0, FALSE, NULL))
-    return;
+  if (op->entry->state == GH_STORE_OUTBOX_QUEUED) {
+    if (gh_store_has_worker(self->store)) {
+      persist_round(op, GH_STORE_OUTBOX_SEALING, 0, FALSE, NULL);
+      return;
+    }
+    if (!op_persist(op, GH_STORE_OUTBOX_SEALING, 0, FALSE, NULL))
+      return;
+  }
   op->signing = g_cancellable_new();
   op->signer_pending = TRUE;
   op_refresh(op);
@@ -716,6 +819,89 @@ start_sign(GhNip29Op *op)
 }
 
 /* ---- Publishing ----------------------------------------------------------------- */
+
+static void round_end(GhNip29Op *op);
+
+static void
+apply_outcome(GhNip29Op *op, GhStoreOutboxTarget *target, GhRelayPublishOutcome outcome,
+              GhRelayOkPrefix prefix, const gchar *message, gboolean count)
+{
+  target->outcome = outcome;
+  target->ok_prefix = prefix == GH_RELAY_OK_PREFIX_NONE ? -1 : (gint)prefix;
+  g_free(target->ok_message);
+  /* Buzz batch adds may name 100 people. Keep the full bounded report in
+   * the live receipt; the persisted diagnostic text keeps its store bound. */
+  gsize max_text = op->kind == NOSTR_KIND_SIMPLE_GROUP_ADD_USER && message &&
+    (g_str_has_prefix(message, "members: ") || g_str_has_prefix(message, "invalid: members: "))
+      ? 64 * 1024 : MAX_RELAY_TEXT;
+  target->ok_message = message ? g_utf8_make_valid(message, MIN(strlen(message), max_text))
+                               : NULL;
+  if (count) {
+    target->attempts++;
+    target->last_attempt_at = now_unix(op->outbox);
+  }
+}
+
+typedef struct {
+  GhNip29Op *op;
+  gint64 event_row;
+  guint64 generation;
+  GhStoreTargetOutcome record;
+} OutcomeWrite;
+
+static gboolean
+write_outcome(GhStore *store, gpointer data, GError **error)
+{
+  OutcomeWrite *write = data;
+  return gh_store_record_outcome(store, write->event_row, &write->record, error);
+}
+
+static void
+outcome_done(gpointer data, const GError *error)
+{
+  OutcomeWrite *write = data;
+  GhNip29Op *op = write->op;
+  op->writing = OP_WRITE_NONE;
+  gboolean end = op->round_waits_for_outcome;
+  op->round_waits_for_outcome = FALSE;
+  if (!op->outbox || op->dropped)
+    return;
+  if (error) {
+    if (g_error_matches(error, G_IO_ERROR, G_IO_ERROR_CANCELLED) ||
+        g_error_matches(error, GH_STORE_ERROR, GH_STORE_ERROR_NOT_FOUND))
+      worker_write_failed(op, error);
+    else {
+      g_warning("Group outbox relay receipt was not saved: %s", error->message);
+      /* Without a durable receipt an accepted event might be sent twice. */
+      give_up(op, REASON_STORAGE);
+    }
+    return;
+  }
+  GhStoreOutboxTarget *target = op_target(op, NULL);
+  if (!target)
+    return;
+  apply_outcome(op, target, write->record.outcome,
+                write->record.ok_prefix < 0 ? GH_RELAY_OK_PREFIX_NONE : write->record.ok_prefix,
+                write->record.ok_message, write->record.count_attempt);
+  if (op->outbox->generation != write->generation) {
+    if (running(op->outbox))
+      op_queue_eval(op);
+  } else if (end) {
+    round_end(op);
+  } else {
+    op_refresh(op);
+  }
+}
+
+static void
+outcome_free(gpointer data)
+{
+  OutcomeWrite *write = data;
+  g_object_unref(write->op);
+  g_free((gpointer)write->record.relay_url);
+  g_free((gpointer)write->record.ok_message);
+  g_free(write);
+}
 
 static void
 record_outcome(GhNip29Op *op, GhStoreOutboxEvent *event, GhStoreOutboxTarget *target,
@@ -729,29 +915,143 @@ record_outcome(GhNip29Op *op, GhStoreOutboxEvent *event, GhStoreOutboxTarget *ta
     .ok_message = message,
     .count_attempt = count,
   };
+  if (gh_store_has_worker(op->outbox->store)) {
+    OutcomeWrite *write = g_new0(OutcomeWrite, 1);
+    write->op = g_object_ref(op);
+    write->event_row = event->id;
+    write->generation = op->outbox->generation;
+    write->record = record;
+    write->record.relay_url = g_strdup(target->relay_url);
+    write->record.ok_message = g_strdup(message);
+    op->writing = OP_WRITE_OUTCOME;
+    gh_store_submit_metadata(op->outbox->store, write_outcome, outcome_done, write, outcome_free);
+    return;
+  }
   g_autoptr(GError) error = NULL;
   gboolean stored = gh_store_record_outcome(op->outbox->store, event->id, &record, &error);
-  target->outcome = outcome;
-  target->ok_prefix = record.ok_prefix;
-  g_free(target->ok_message);
-  /* Buzz batch adds may name 100 people. Keep the full bounded report in
-   * the live receipt; the persisted diagnostic text keeps its store bound. */
-  gsize max_text = op->kind == NOSTR_KIND_SIMPLE_GROUP_ADD_USER && message &&
-    (g_str_has_prefix(message, "members: ") || g_str_has_prefix(message, "invalid: members: "))
-      ? 64 * 1024 : MAX_RELAY_TEXT;
-  target->ok_message = message ? g_utf8_make_valid(message, MIN(strlen(message), max_text))
-                               : NULL;
-  if (count) {
-    target->attempts++;
-    target->last_attempt_at = now_unix(op->outbox);
-  }
+  apply_outcome(op, target, outcome, prefix, message, count);
   if (!stored)
     op_store_failed(op, error);
+}
+
+typedef struct {
+  GhNip29Op *op;
+  gint64 id;
+  guint64 generation;
+  GhStoreOutboxUpdate update;
+  guint undo_attempt;
+} RoundWrite;
+
+static gboolean
+write_round(GhStore *store, gpointer data, GError **error)
+{
+  RoundWrite *write = data;
+  if (write->undo_attempt)
+    return gh_store_outbox_abandon_unstarted_round(store, write->id, write->undo_attempt, error);
+  return gh_store_outbox_update(store, write->id, &write->update, error);
+}
+
+static void publish_start(GhNip29Op *op);
+static gboolean allow_network_mode(GhNip29Op *op);
+static void round_free(gpointer data);
+
+static void
+round_done(gpointer data, const GError *error)
+{
+  RoundWrite *write = data;
+  GhNip29Op *op = write->op;
+  op->writing = OP_WRITE_NONE;
+  if (!op->outbox || op->dropped)
+    return;
+  if (error) {
+    worker_write_failed(op, error);
+    if (!op->dropped && op->outbox && write->update.state == GH_STORE_OUTBOX_NEEDS_ATTENTION &&
+        !g_error_matches(error, G_IO_ERROR, G_IO_ERROR_CANCELLED)) {
+      /* Do not retry signing/sending automatically after a terminal failure. */
+      op->entry->state = GH_STORE_OUTBOX_NEEDS_ATTENTION;
+      op->entry->next_attempt_at = 0;
+      g_free(op->entry->last_error);
+      op->entry->last_error = g_strdup(write->update.last_error);
+      op_refresh(op);
+    }
+    return;
+  }
+  op->entry->state = write->update.state;
+  op->entry->next_attempt_at = write->update.next_attempt_at;
+  if (write->undo_attempt)
+    op->entry->attempts = write->undo_attempt - 1;
+  else if (write->update.count_attempt)
+    op->entry->attempts++;
+  g_free(op->entry->last_error);
+  op->entry->last_error = g_strdup(write->update.last_error);
+  if (op->outbox->generation == write->generation)
+    op_refresh(op);
+  if (!op->outbox || op->dropped || op->entry->state != write->update.state)
+    return;
+  if (write->update.state == GH_STORE_OUTBOX_PUBLISHING) {
+    if (running(op->outbox) && op->outbox->generation == write->generation &&
+        target_allowed(op, &(gboolean){FALSE}) && allow_network_mode(op)) {
+      publish_start(op);
+    } else if (op->kind == GH_BUZZ_KIND_EDIT && op->writing == OP_WRITE_NONE) {
+      /* This live completion knows the relay was never called. A recovered
+       * PUBLISHING row without that evidence remains non-retriable. */
+      RoundWrite *undo = g_new0(RoundWrite, 1);
+      undo->op = g_object_ref(op);
+      undo->id = write->id;
+      undo->generation = op->outbox->generation;
+      undo->update.state = GH_STORE_OUTBOX_WAITING_RETRY;
+      undo->undo_attempt = op->entry->attempts;
+      op->writing = OP_WRITE_ROUND;
+      gh_store_submit_metadata(op->outbox->store, write_round, round_done, undo, round_free);
+    } else if (running(op->outbox) && op->writing == OP_WRITE_NONE) {
+      op_queue_eval(op);
+    }
+  } else if (running(op->outbox)) {
+    op_queue_eval(op);
+  }
+}
+
+static void
+round_free(gpointer data)
+{
+  RoundWrite *write = data;
+  g_object_unref(write->op);
+  g_free((gpointer)write->update.last_error);
+  g_free(write);
+}
+
+static void
+persist_round(GhNip29Op *op, GhStoreOutboxState state, gint64 next, gboolean count,
+              const gchar *reason)
+{
+  if (gh_store_has_worker(op->outbox->store)) {
+    RoundWrite *write = g_new0(RoundWrite, 1);
+    write->op = g_object_ref(op);
+    write->id = op->entry->id;
+    write->generation = op->outbox->generation;
+    if (state == GH_STORE_OUTBOX_NEEDS_ATTENTION) {
+      op->manual = FALSE;
+      op_cancel_timer(op);
+    }
+    write->update = (GhStoreOutboxUpdate){ state, next, count, g_strdup(reason) };
+    op->writing = OP_WRITE_ROUND;
+    gh_store_submit_metadata(op->outbox->store, write_round, round_done, write, round_free);
+  } else if (state == GH_STORE_OUTBOX_NEEDS_ATTENTION) {
+    give_up(op, reason);
+  } else if (op_persist(op, state, next, count, reason)) {
+    op_refresh(op);
+    if (next > 0 && !op->dropped && op->outbox)
+      op_schedule(op, next);
+  }
 }
 
 static void
 round_end(GhNip29Op *op)
 {
+  if (op->writing == OP_WRITE_OUTCOME) {
+    op->round_waits_for_outcome = TRUE;
+    return;
+  }
   GhNip29Outbox *self = op->outbox;
   GhStoreOutboxTarget *target = op_target(op, NULL);
   gint64 now = now_unix(self);
@@ -760,30 +1060,26 @@ round_end(GhNip29Op *op)
   case GH_NIP29_OP_ACCEPTED:
   case GH_NIP29_OP_DUPLICATE:
   case GH_NIP29_OP_PENDING_APPROVAL:
-    if (op_persist(op, GH_STORE_OUTBOX_SETTLED, 0, FALSE, NULL))
-      op_refresh(op);
+    persist_round(op, GH_STORE_OUTBOX_SETTLED, 0, FALSE, NULL);
     return;
   case GH_NIP29_OP_REJECTED:
   case GH_NIP29_OP_NOT_SENT:
   case GH_NIP29_OP_CANCELLED:
-    give_up(op, REASON_REFUSED);
+    persist_round(op, GH_STORE_OUTBOX_NEEDS_ATTENTION, 0, FALSE, REASON_REFUSED);
     return;
   default:
     break;
   }
   if (op->kind == GH_BUZZ_KIND_EDIT) {
-    give_up(op, REASON_EDIT_UNCERTAIN);
+    persist_round(op, GH_STORE_OUTBOX_NEEDS_ATTENTION, 0, FALSE, REASON_EDIT_UNCERTAIN);
     return;
   }
   if (now >= deadline(op->entry)) {
-    give_up(op, REASON_TIMED_OUT);
+    persist_round(op, GH_STORE_OUTBOX_NEEDS_ATTENTION, 0, FALSE, REASON_TIMED_OUT);
     return;
   }
   gint64 next = MIN(now + backoff_after(self->clock, op->entry->attempts), deadline(op->entry));
-  if (!op_persist(op, GH_STORE_OUTBOX_WAITING_RETRY, next, FALSE, NULL))
-    return;
-  op_refresh(op);
-  op_schedule(op, next);
+  persist_round(op, GH_STORE_OUTBOX_WAITING_RETRY, next, FALSE, NULL);
 }
 
 static void
@@ -803,7 +1099,7 @@ on_publish_update(GhRelayPublish *publish, const GhRelayPublishResult *result, g
       return;
     }
     record_outcome(op, event, target, result->outcome, result->prefix, result->message, TRUE);
-    if (!op->dropped)
+    if (!op->dropped && op->writing == OP_WRITE_NONE)
       op_refresh(op);
   }
   g_object_unref(op);
@@ -838,8 +1134,14 @@ publish_start(GhNip29Op *op)
   /* A round interrupted by a switch or crash (still PUBLISHING) resumes
    * without counting another attempt: nobody answered it. */
   gboolean count = op->entry->state != GH_STORE_OUTBOX_PUBLISHING;
-  if (!op_persist(op, GH_STORE_OUTBOX_PUBLISHING, 0, count, NULL))
+  if (gh_store_has_worker(self->store)) {
+    if (count) {
+      persist_round(op, GH_STORE_OUTBOX_PUBLISHING, 0, TRUE, NULL);
+      return;
+    }
+  } else if (!op_persist(op, GH_STORE_OUTBOX_PUBLISHING, 0, count, NULL)) {
     return;
+  }
   g_autoptr(GError) error = NULL;
   GhRelayPublish *publish = self->custom_transport
     ? gh_relay_publish_new_with_transport(self->generation, event->event_json, &self->transport,
@@ -949,7 +1251,7 @@ op_eval(GhNip29Op *op)
   default:
     break;
   }
-  if (op->signing || op->publish)
+  if (op->signing || op->publish || op->writing != OP_WRITE_NONE)
     return;
   g_object_ref(op);
   gint64 now = now_unix(op->outbox);
@@ -1270,7 +1572,7 @@ gh_nip29_outbox_retry(GhNip29Outbox *self, GhNip29Op *op, GError **error)
 {
   g_return_val_if_fail(GH_IS_NIP29_OUTBOX(self), FALSE);
   g_return_val_if_fail(GH_IS_NIP29_OP(op), FALSE);
-  if (op->outbox != self || op->dropped || !op->can_retry) {
+  if (op->outbox != self || op->dropped || !op->can_retry || op->writing != OP_WRITE_NONE) {
     g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT,
                         "This operation is not waiting to be retried");
     return FALSE;
@@ -1302,6 +1604,11 @@ gh_nip29_outbox_cancel(GhNip29Outbox *self, GhNip29Op *op, GError **error)
   g_return_val_if_fail(GH_IS_NIP29_OP(op), FALSE);
   if (op->outbox != self || op->dropped)
     return FALSE;
+  if (op->writing == OP_WRITE_OUTCOME || op->writing == OP_WRITE_ROUND) {
+    g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_PENDING,
+                        "An outbox update is still being saved");
+    return FALSE;
+  }
   if (op->entry->state == GH_STORE_OUTBOX_CANCELLED)
     return TRUE;
   GhStoreOutboxTarget *target = op_target(op, NULL);

@@ -427,6 +427,10 @@ NostrEvent *gh_nip29_room_dup_buzz_snapshot(GhNip29Room *, gint kind);
 const gchar *gh_nip29_room_get_buzz_role(GhNip29Room *, const gchar *pubkey);
 GhNip29Op *gh_nip29_service_enqueue_buzz_admin(GhNip29Service *, const gchar *url,
   guint64 generation, guint64 epoch, const gchar *channel, NostrEvent *, GError **);
+void gh_nip29_service_enqueue_buzz_admin_async(GhNip29Service *, const gchar *url,
+  guint64 generation, guint64 epoch, const gchar *channel, NostrEvent *,
+  GAsyncReadyCallback, gpointer);
+GhNip29Op *gh_nip29_service_enqueue_buzz_admin_finish(GhNip29Service *, GAsyncResult *, GError **);
 gboolean gh_nip29_room_get_buzz_dm(GhNip29Room *);
 GStrv gh_nip29_room_dup_buzz_dm_peers(GhNip29Room *);
 void gh_nip29_room_set_buzz_dm_names(GhNip29Room *, GHashTable *names);

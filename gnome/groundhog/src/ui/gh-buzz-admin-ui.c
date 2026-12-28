@@ -16,6 +16,7 @@ typedef struct {
   GhBuzzWorkspace *workspace;
   GhNip29Room *room;
   GhNip29Op *op;
+  gboolean saving;
   gulong op_handler;
   gchar *id, *baseline;
   gchar *original[GH_BUZZ_ADMIN_N_FIELDS];
@@ -794,25 +795,49 @@ watch(Form *form, GhNip29Op *op, const GError *error)
 }
 
 static void
+admin_operation_ready(GObject *source, GAsyncResult *result, gpointer data)
+{
+  g_autoptr(GtkWidget) dialog = take_widget(data);
+  g_autoptr(GError) error = NULL;
+  g_autoptr(GhNip29Op) op = gh_buzz_admin_operation_finish(GH_BUZZ_WORKSPACE(source), result, &error);
+  if (!dialog)
+    return;
+  Form *form = g_object_get_data(G_OBJECT(dialog), "buzz-channel-form");
+  form->saving = FALSE;
+  if (op && !form->room)
+    form->id = g_strdup(gh_nip29_op_get_group_id(op));
+  watch(form, g_steal_pointer(&op), error);
+  refresh(form);
+}
+
+static void
+begin_save(Form *form)
+{
+  form->saving = TRUE;
+  status_text(form, _("Sending to the workspace…"));
+  refresh(form);
+}
+
+static void
 create_clicked(GtkButton *button, Form *form)
 {
   (void)button;
-  if (form->op)
+  if (form->op || form->saving)
     return;
   gtk_widget_set_visible(GTK_WIDGET(form->name_error), FALSE);
   gtk_widget_remove_css_class(form->row[GH_BUZZ_ADMIN_NAME], "error");
   g_clear_pointer(&form->id, g_free);
   g_autofree gchar *name = g_strdup(value_of(form, GH_BUZZ_ADMIN_NAME));
   g_strstrip(name);
-  g_autoptr(GError) error = NULL;
-  GhNip29Op *op = gh_buzz_admin_create(form->workspace, name, value_of(form, GH_BUZZ_ADMIN_ABOUT),
+  begin_save(form);
+  gh_buzz_admin_create_async(form->workspace, name, value_of(form, GH_BUZZ_ADMIN_ABOUT),
     choice(GTK_WIDGET(form->type), "stream", "forum"),
     g_str_equal(value_of(form, GH_BUZZ_ADMIN_VISIBILITY), "private"),
     gtk_widget_get_visible(form->row[GH_BUZZ_ADMIN_UNLISTED]) &&
       g_str_equal(value_of(form, GH_BUZZ_ADMIN_UNLISTED), "true"),
     gtk_widget_get_visible(form->row[GH_BUZZ_ADMIN_ADMIN_ADDS]) &&
-      g_str_equal(value_of(form, GH_BUZZ_ADMIN_ADMIN_ADDS), "true"), &form->id, &error);
-  watch(form, op, error);
+      g_str_equal(value_of(form, GH_BUZZ_ADMIN_ADMIN_ADDS), "true"),
+    admin_operation_ready, weak_widget(GTK_WIDGET(form->dialog)));
 }
 
 static void
@@ -916,14 +941,18 @@ confirmed(AdwAlertDialog *dialog, const gchar *response, Confirmation *confirm)
 {
   (void)dialog;
   Form *form = g_object_get_data(G_OBJECT(confirm->parent), "buzz-channel-form");
-  if (form->op || !g_str_equal(response, "apply"))
+  if (form->op || form->saving || !g_str_equal(response, "apply"))
     return;
+  if (confirm->action == CONFIRM_DELETE) {
+    begin_save(form);
+    gh_buzz_admin_delete_async(form->workspace, form->room, admin_operation_ready,
+                               weak_widget(GTK_WIDGET(form->dialog)));
+    return;
+  }
   g_autoptr(GError) error = NULL;
   GhNip29Op *op = NULL;
   if (confirm->action == CONFIRM_REMOVE)
     op = gh_buzz_admin_remove(form->workspace, form->room, confirm->key, &error);
-  else if (confirm->action == CONFIRM_DELETE)
-    op = gh_buzz_admin_delete(form->workspace, form->room, &error);
   else {
     GhBuzzChannelPatch patch = { .value[GH_BUZZ_ADMIN_ARCHIVED] = "true" };
     op = gh_buzz_admin_patch(form->workspace, form->room, &patch, &error);
@@ -1146,11 +1175,12 @@ static void
 refresh(Form *form)
 {
   gboolean dirty = FALSE;
+  gboolean ready = !form->op && !form->saving;
   for (guint i = 0; i < GH_BUZZ_ADMIN_ARCHIVED; i++) {
     if (!form->row[i])
       continue;
     gboolean allowed = !form->room || gh_buzz_admin_can_edit(form->workspace, form->room, i);
-    gtk_widget_set_sensitive(form->row[i], !form->op && allowed);
+    gtk_widget_set_sensitive(form->row[i], ready && allowed);
     if (form->room) {
       gtk_widget_set_visible(form->row[i], allowed);
       if (allowed && g_strcmp0(value_of(form, i), form->original[i]))
@@ -1160,17 +1190,17 @@ refresh(Form *form)
   const gchar *name = value_of(form, GH_BUZZ_ADMIN_NAME);
   g_autofree gchar *trim = name ? g_strstrip(g_strdup(name)) : NULL;
   if (!form->room) {
-    gtk_widget_set_sensitive(GTK_WIDGET(form->type), !form->op);
-    gtk_widget_set_sensitive(form->submit, !form->op && trim && *trim && gh_buzz_admin_can_create(form->workspace));
+    gtk_widget_set_sensitive(GTK_WIDGET(form->type), ready);
+    gtk_widget_set_sensitive(form->submit, ready && trim && *trim && gh_buzz_admin_can_create(form->workspace));
     return;
   }
-  gtk_widget_set_sensitive(form->submit, !form->op && dirty && (!trim || *trim));
+  gtk_widget_set_sensitive(form->submit, ready && dirty && (!trim || *trim));
   if (!form->add)
     return;
   set_action(form->add, gh_buzz_admin_can_add(form->workspace, form->room) &&
-             gh_buzz_workspace_get_roster_available(form->workspace), !form->op);
-  set_action(form->delete, gh_buzz_admin_can_delete(form->workspace, form->room), !form->op);
-  set_action(form->archive, gh_buzz_admin_can_edit(form->workspace, form->room, GH_BUZZ_ADMIN_ARCHIVED), !form->op);
+             gh_buzz_workspace_get_roster_available(form->workspace), ready);
+  set_action(form->delete, gh_buzz_admin_can_delete(form->workspace, form->room), ready);
+  set_action(form->archive, gh_buzz_admin_can_edit(form->workspace, form->room, GH_BUZZ_ADMIN_ARCHIVED), ready);
   g_autofree gchar *archived = gh_buzz_admin_dup_field(form->room, GH_BUZZ_ADMIN_ARCHIVED);
   gtk_button_set_label(GTK_BUTTON(form->archive), g_strcmp0(archived, "true") == 0 ?
                        _("_Unarchive") : _("_Archive…"));

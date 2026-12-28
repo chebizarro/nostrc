@@ -2,6 +2,42 @@
 #include "gh-buzz-admin.h"
 
 static void
+test_admin_completed(GObject *source, GAsyncResult *result, gpointer data)
+{
+  LeaveWait *wait = data;
+  wait->op = gh_buzz_admin_operation_finish(GH_BUZZ_WORKSPACE(source), result, &wait->error);
+  wait->done = TRUE;
+}
+
+static GhNip29Op *
+test_admin_create(GhBuzzWorkspace *workspace, const gchar *name, const gchar *about,
+                  const gchar *type, gboolean private_channel, gboolean unlisted,
+                  gboolean admin_adds, gchar **id, GError **error)
+{
+  LeaveWait wait = {0};
+  gh_buzz_admin_create_async(workspace, name, about, type, private_channel, unlisted, admin_adds,
+                            test_admin_completed, &wait);
+  g_assert_false(wait.done);
+  gh_test_spin_until(leave_commit_done, &wait);
+  if (wait.error)
+    g_propagate_error(error, wait.error);
+  *id = wait.op ? g_strdup(gh_nip29_op_get_group_id(wait.op)) : NULL;
+  return wait.op;
+}
+
+static GhNip29Op *
+test_admin_delete(GhBuzzWorkspace *workspace, GhNip29Room *room, GError **error)
+{
+  LeaveWait wait = {0};
+  gh_buzz_admin_delete_async(workspace, room, test_admin_completed, &wait);
+  g_assert_false(wait.done);
+  gh_test_spin_until(leave_commit_done, &wait);
+  if (wait.error)
+    g_propagate_error(error, wait.error);
+  return wait.op;
+}
+
+static void
 community_roster(Nip29Relay *relay, const gchar *own_role, const gchar *other_role)
 {
   NostrTags *tags = nostr_tags_new(0);
@@ -323,8 +359,14 @@ buzz_admin_test_create(void)
   f.relay.hold_eose = FALSE;
   f.relay.buzz_admin_hold_state = TRUE;
   g_autoptr(GError) error = NULL;
+  g_autoptr(GBytes) key = fixture_key();
+  g_assert_true(gh_store_enable_worker(f.core.store, key, &error));
+  g_assert_no_error(error);
+  sqlite3 *db = gh_store_get_db(f.core.store);
+  guint owner_writes = 0;
+  g_assert_cmpint(sqlite3_set_authorizer(db, deny_owner_lifecycle_write, &owner_writes), ==, SQLITE_OK);
   g_autofree gchar *id = NULL;
-  g_autoptr(GhNip29Op) op = gh_buzz_admin_create(workspace, "New Room", "Description", "forum",
+  g_autoptr(GhNip29Op) op = test_admin_create(workspace, "New Room", "Description", "forum",
     TRUE, FALSE, FALSE, &id, &error);
   g_assert_no_error(error);
   g_assert_nonnull(op);
@@ -354,12 +396,25 @@ buzz_admin_test_create(void)
 
   g_clear_object(&op);
   g_clear_pointer(&id, g_free);
-  op = gh_buzz_admin_create(workspace, "Duplicate", NULL, "stream", FALSE, FALSE, FALSE, &id, &error);
+  op = test_admin_create(workspace, "Duplicate", NULL, "stream", FALSE, FALSE, FALSE, &id, &error);
   g_assert_no_error(error);
   g_assert_nonnull(op);
   wait_op(op, GH_NIP29_OP_REJECTED);
   g_assert_true(gh_buzz_admin_duplicate_name(gh_nip29_op_get_relay_message(op)));
   g_assert_cmpuint(g_list_model_get_n_items(rooms.model), ==, 1);
+
+  g_clear_object(&op);
+  op = test_admin_delete(workspace, room, &error);
+  g_assert_no_error(error);
+  g_assert_nonnull(op);
+  wait_op(op, GH_NIP29_OP_ACCEPTED);
+  g_assert_true(gh_nip29_room_get_buzz_access(room)); /* relay receipt is not state */
+  buzz_admin_delete_state(&f.relay, gh_nip29_room_get_group_id(room), hex_alice);
+  rooms.n = 0;
+  gh_test_spin_until(buzz_count_is, &rooms);
+  g_assert_false(gh_nip29_room_get_buzz_access(room));
+  g_assert_cmpuint(owner_writes, ==, 0);
+  g_assert_cmpint(sqlite3_set_authorizer(db, NULL, NULL), ==, SQLITE_OK);
   buzz_down(&f);
 }
 
@@ -486,7 +541,7 @@ buzz_admin_test_settings(void)
 
   g_clear_object(&op);
   f.relay.buzz_admin_hold_state = TRUE;
-  op = gh_buzz_admin_delete(workspace, room, &error);
+  op = test_admin_delete(workspace, room, &error);
   g_assert_no_error(error);
   g_assert_nonnull(op);
   wait_op(op, GH_NIP29_OP_ACCEPTED);
@@ -544,7 +599,7 @@ buzz_admin_test_non_admin(void)
   g_assert_null(gh_buzz_admin_patch(workspace, room, &patch, &error));
   g_assert_error(error, G_IO_ERROR, G_IO_ERROR_PERMISSION_DENIED);
   g_clear_error(&error);
-  g_assert_null(gh_buzz_admin_delete(workspace, room, &error));
+  g_assert_null(test_admin_delete(workspace, room, &error));
   g_assert_error(error, G_IO_ERROR, G_IO_ERROR_PERMISSION_DENIED);
   g_clear_error(&error);
   g_assert_true(gh_buzz_admin_can_edit(workspace, room, GH_BUZZ_ADMIN_TOPIC));

@@ -4857,6 +4857,35 @@ fail:
   return FALSE;
 }
 
+/* The caller must have observed the original publish round not starting. The
+ * state and attempt comparison prevents rearming a cancelled or later round. */
+gboolean
+gh_store_outbox_abandon_unstarted_round(GhStore *store, gint64 id, guint attempt, GError **error)
+{
+  g_return_val_if_fail(attempt > 0, FALSE);
+  sqlite3_stmt *stmt = store_prepare(store,
+    "UPDATE outbox SET state=?1, attempts=attempts-1 WHERE id=?2 AND backend=?3 "
+    "AND state=?4 AND attempts=?5", error);
+  if (!stmt)
+    return FALSE;
+  BIND(sqlite3_bind_int(stmt, 1, GH_STORE_OUTBOX_WAITING_RETRY));
+  BIND(sqlite3_bind_int64(stmt, 2, id));
+  BIND(sqlite3_bind_int(stmt, 3, GH_STORE_BACKEND_NIP29));
+  BIND(sqlite3_bind_int(stmt, 4, GH_STORE_OUTBOX_PUBLISHING));
+  BIND(sqlite3_bind_int64(stmt, 5, attempt));
+  if (!store_step_done(store, stmt, "Rearming an unstarted outbox round", error))
+    goto fail;
+  sqlite3_finalize(stmt);
+  if (sqlite3_changes(store->db) == 1)
+    return TRUE;
+  g_set_error_literal(error, GH_STORE_ERROR, GH_STORE_ERROR_STATE,
+                      "The original outbox round is no longer current");
+  return FALSE;
+fail:
+  sqlite3_finalize(stmt);
+  return FALSE;
+}
+
 /* nostrc-5x5b: the decrypted attachment cache (gh-store-media.h) goes with
  * the messages that named it. Run in the transaction that deletes messages,
  * before they go: deletes every media row whose file identity (x, key and

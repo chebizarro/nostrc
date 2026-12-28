@@ -1238,7 +1238,7 @@ test_buzz_ui(void)
   g_autoptr(SoupWebsocketConnection) deleted_search = g_object_ref(f.relay.buzz_search_connection);
   g_test_message("Signed channel deletion closes a held search without EOSE");
   f.relay.buzz_admin_hold_state = TRUE;
-  g_autoptr(GhNip29Op) send = gh_buzz_admin_delete(workspace, room, &error);
+  g_autoptr(GhNip29Op) send = test_admin_delete(workspace, room, &error);
   g_assert_no_error(error);
   g_assert_nonnull(send);
   UI_WAIT(gh_nip29_op_result_is_final(gh_nip29_op_get_result(send)));

@@ -784,6 +784,10 @@ typedef struct {
  * absent. */
 gboolean gh_store_outbox_update(GhStore *store, gint64 outbox_id,
                                 const GhStoreOutboxUpdate *update, GError **error);
+/* NIP-29 only: rearm a still-current PUBLISHING round the owner knows did
+ * not reach the relay. Do not use for a PUBLISHING row recovered at startup. */
+gboolean gh_store_outbox_abandon_unstarted_round(GhStore *store, gint64 id, guint attempt,
+                                                 GError **error);
 /* Records whether the recipient of a stored wrap had no usable kind-10050
  * when last looked up (nostrc-9cho), so the verdict outlives the session.
  * NOT_FOUND if absent. */

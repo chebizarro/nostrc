@@ -106,6 +106,9 @@ GhNip29Room *gh_buzz_workspace_dup_channel_room(GhBuzzWorkspace *, const gchar *
 GhNip29Op *gh_buzz_workspace_enqueue_admin(GhBuzzWorkspace *, const gchar *id,
                                            NostrEvent *, GError **);
 
+void gh_buzz_workspace_enqueue_admin_async(GhBuzzWorkspace *, const gchar *id, NostrEvent *,
+                                          GAsyncReadyCallback, gpointer);
+
 /* Borrowed, current Workspace transport context for community administration. */
 typedef struct {
   GhAccountController *accounts;

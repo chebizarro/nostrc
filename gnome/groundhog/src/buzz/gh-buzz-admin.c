@@ -412,19 +412,24 @@ send(GhBuzzWorkspace *workspace, const gchar *id, gint kind, NostrTags *tags, GE
     fail(error, G_IO_ERROR_INVALID_ARGUMENT, "Invalid channel command");
 }
 
-GhNip29Op *
-gh_buzz_admin_create(GhBuzzWorkspace *workspace, const gchar *name, const gchar *about,
+static NostrEvent *
+create_command(GhBuzzWorkspace *workspace, const gchar *name, const gchar *about,
                     const gchar *type, gboolean private_channel, gboolean unlisted,
                     gboolean admin_adds, gchar **id, GError **error)
 {
   *id = NULL;
   if (!gh_buzz_admin_can_create(workspace) ||
       (unlisted && !gh_buzz_workspace_supports_extension(workspace, "buzz-unlisted-channels")) ||
-      (admin_adds && !gh_buzz_workspace_supports_extension(workspace, "buzz-admin-adds")))
-    return fail(error, G_IO_ERROR_PERMISSION_DENIED, "Channel creation is not available");
+      (admin_adds && !gh_buzz_workspace_supports_extension(workspace, "buzz-admin-adds"))) {
+    g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_PERMISSION_DENIED,
+                        "Channel creation is not available");
+    return NULL;
+  }
   if (!valid_field(GH_BUZZ_ADMIN_NAME, name) || (about && !valid_field(GH_BUZZ_ADMIN_ABOUT, about)) ||
-      (!is_role(type, "stream") && !is_role(type, "forum")))
-    return fail(error, G_IO_ERROR_INVALID_ARGUMENT, "Invalid channel name or type");
+      (!is_role(type, "stream") && !is_role(type, "forum"))) {
+    g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT, "Invalid channel name or type");
+    return NULL;
+  }
   g_autofree gchar *uuid = g_uuid_string_random();
   NostrTags *tags = nostr_tags_new(3, nostr_tag_new("name", name, NULL),
     nostr_tag_new("visibility", private_channel ? "private" : "open", NULL),
@@ -435,10 +440,35 @@ gh_buzz_admin_create(GhBuzzWorkspace *workspace, const gchar *name, const gchar 
     nostr_tags_append(tags, nostr_tag_new("unlisted", "true", NULL));
   if (admin_adds)
     nostr_tags_append(tags, nostr_tag_new("admin_adds", "true", NULL));
-  GhNip29Op *op = send(workspace, uuid, NOSTR_KIND_SIMPLE_GROUP_CREATE_GROUP, tags, error);
-  if (op)
+  NostrEvent *event = gh_buzz_wire_channel_command(NOSTR_KIND_SIMPLE_GROUP_CREATE_GROUP, uuid, tags);
+  if (event)
     *id = g_steal_pointer(&uuid);
-  return op;
+  else
+    g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT, "Invalid channel command");
+  return event;
+}
+
+static void
+admin_return_error(GhBuzzWorkspace *workspace, GAsyncReadyCallback callback, gpointer data,
+                   GError *error)
+{
+  g_autoptr(GTask) task = g_task_new(workspace, NULL, callback, data);
+  g_task_return_error(task, error);
+}
+
+void
+gh_buzz_admin_create_async(GhBuzzWorkspace *workspace, const gchar *name, const gchar *about,
+                          const gchar *type, gboolean private_channel, gboolean unlisted,
+                          gboolean admin_adds, GAsyncReadyCallback callback, gpointer data)
+{
+  g_autoptr(GError) error = NULL;
+  g_autofree gchar *id = NULL;
+  g_autoptr(NostrEvent) event = create_command(workspace, name, about, type, private_channel,
+                                              unlisted, admin_adds, &id, &error);
+  if (event)
+    gh_buzz_workspace_enqueue_admin_async(workspace, id, event, callback, data);
+  else
+    admin_return_error(workspace, callback, data, g_steal_pointer(&error));
 }
 
 GhNip29Op *
@@ -471,13 +501,30 @@ gh_buzz_admin_patch(GhBuzzWorkspace *workspace, GhNip29Room *room,
               tags, error);
 }
 
-GhNip29Op *
-gh_buzz_admin_delete(GhBuzzWorkspace *workspace, GhNip29Room *room, GError **error)
+void
+gh_buzz_admin_delete_async(GhBuzzWorkspace *workspace, GhNip29Room *room,
+                          GAsyncReadyCallback callback, gpointer data)
 {
-  if (!gh_buzz_admin_can_delete(workspace, room))
-    return fail(error, G_IO_ERROR_PERMISSION_DENIED, "Only a channel owner can delete it");
-  return send(workspace, gh_nip29_room_get_group_id(room), NOSTR_KIND_SIMPLE_GROUP_DELETE_GROUP,
-              nostr_tags_new(0), error);
+  if (!gh_buzz_admin_can_delete(workspace, room)) {
+    admin_return_error(workspace, callback, data,
+      g_error_new_literal(G_IO_ERROR, G_IO_ERROR_PERMISSION_DENIED, "Only a channel owner can delete it"));
+    return;
+  }
+  const gchar *id = gh_nip29_room_get_group_id(room);
+  g_autoptr(NostrEvent) event = gh_buzz_wire_channel_command(NOSTR_KIND_SIMPLE_GROUP_DELETE_GROUP,
+                                                             id, nostr_tags_new(0));
+  if (event)
+    gh_buzz_workspace_enqueue_admin_async(workspace, id, event, callback, data);
+  else
+    admin_return_error(workspace, callback, data,
+      g_error_new_literal(G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT, "Invalid channel command"));
+}
+
+GhNip29Op *
+gh_buzz_admin_operation_finish(GhBuzzWorkspace *workspace, GAsyncResult *result, GError **error)
+{
+  g_return_val_if_fail(g_task_is_valid(result, workspace), NULL);
+  return g_task_propagate_pointer(G_TASK(result), error);
 }
 
 GhNip29Op *

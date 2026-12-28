@@ -2459,12 +2459,15 @@ leave_commit_done(gpointer data)
 }
 
 static int
-deny_owner_lifecycle_insert(void *data, int action, const char *table, const char *column,
+deny_owner_lifecycle_write(void *data, int action, const char *table, const char *column,
                             const char *db, const char *trigger)
 {
   (void)column; (void)db; (void)trigger;
-  if (action == SQLITE_INSERT &&
-      (g_strcmp0(table, "nip29_groups") == 0 || g_strcmp0(table, "outbox") == 0)) {
+  if ((action == SQLITE_INSERT &&
+       (g_strcmp0(table, "nip29_groups") == 0 || g_strcmp0(table, "outbox") == 0 ||
+        g_strcmp0(table, "outbox_events") == 0 || g_strcmp0(table, "outbox_targets") == 0)) ||
+      (action == SQLITE_UPDATE &&
+       (g_strcmp0(table, "outbox") == 0 || g_strcmp0(table, "outbox_targets") == 0))) {
     ++*(guint *)data;
     return SQLITE_DENY;
   }
@@ -2491,7 +2494,7 @@ test_lifecycle_worker(void)
 
   sqlite3 *db = gh_store_get_db(f.store);
   guint owner_inserts = 0;
-  g_assert_cmpint(sqlite3_set_authorizer(db, deny_owner_lifecycle_insert, &owner_inserts), ==, SQLITE_OK);
+  g_assert_cmpint(sqlite3_set_authorizer(db, deny_owner_lifecycle_write, &owner_inserts), ==, SQLITE_OK);
   g_autoptr(GhNip29Room) abort = join(&f, &relay, "abort-worker", NULL);
   wait_join(abort, GH_NIP29_JOIN_NOT_SENT);
   g_assert_null(gh_nip29_service_lookup(f.service, relay.url, "abort-worker"));

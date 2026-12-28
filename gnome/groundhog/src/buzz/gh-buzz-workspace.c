@@ -2145,6 +2145,44 @@ gh_buzz_workspace_enqueue_admin(GhBuzzWorkspace *self, const gchar *id, NostrEve
   return op;
 }
 
+static void
+admin_enqueued(GObject *source, GAsyncResult *result, gpointer data)
+{
+  g_autoptr(GTask) task = data;
+  GhBuzzWorkspace *self = g_task_get_source_object(task);
+  g_autoptr(GError) error = NULL;
+  g_autoptr(GhNip29Op) op = gh_nip29_service_enqueue_buzz_admin_finish(GH_NIP29_SERVICE(source),
+                                                                      result, &error);
+  if (!op) {
+    g_task_return_error(task, g_steal_pointer(&error));
+    return;
+  }
+  const guint64 *epoch = g_task_get_task_data(task);
+  if (!current(self, *epoch) || self->state != GH_BUZZ_READY) {
+    g_task_return_new_error(task, G_IO_ERROR, G_IO_ERROR_PERMISSION_DENIED, "Workspace access changed");
+    return;
+  }
+  g_signal_connect_object(op, "notify::result", G_CALLBACK(admin_receipt), self, 0);
+  admin_receipt(op, NULL, self);
+  g_task_return_pointer(task, g_steal_pointer(&op), g_object_unref);
+}
+
+void
+gh_buzz_workspace_enqueue_admin_async(GhBuzzWorkspace *self, const gchar *id, NostrEvent *event,
+                                     GAsyncReadyCallback callback, gpointer data)
+{
+  g_autoptr(GTask) task = g_task_new(self, NULL, callback, data);
+  if (!current(self, self->epoch) || self->state != GH_BUZZ_READY) {
+    g_task_return_new_error(task, G_IO_ERROR, G_IO_ERROR_PERMISSION_DENIED, "Workspace access changed");
+    return;
+  }
+  guint64 *epoch = g_new(guint64, 1);
+  *epoch = self->epoch;
+  g_task_set_task_data(task, epoch, g_free);
+  gh_nip29_service_enqueue_buzz_admin_async(self->groups, self->record.relay_url, self->generation,
+                                            *epoch, id, event, admin_enqueued, g_steal_pointer(&task));
+}
+
 GhBuzzSignInFailure
 gh_buzz_workspace_get_sign_in_failure(GhBuzzWorkspace *self)
 {
