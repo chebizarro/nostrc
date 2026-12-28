@@ -459,8 +459,23 @@ is in addition to the installed-path list and the Flatpak id, not a
 replacement: a host install still matches `<bindir>/grotto` by path. The
 sibling is exactly as trustworthy as the daemon binary beside it. Test builds
 take the name from `NOSTR_SIGNER_TEST_APPROVER_SIBLING` (set, even empty,
-replaces it). A Grotto Flatpak (daemon inside the sandbox, or portal/D-Bus
-app-id attestation) is not covered and remains open in `nostrc-mevv`.
+replaces it).
+
+**Sandboxed daemons (`nostrc-l1azx`).** The signer runs on the host. Bus PIDs
+are meaningful only in the bus daemon's PID namespace. Inside a Flatpak the
+daemon's connection goes through `xdg-dbus-proxy` and its `/proc` shows only
+the sandbox, so a host PID would name nothing or an unrelated sandbox process.
+No proxy, portal or bus interface tells a sandboxed service who a caller is.
+On Linux `signer_export` therefore requires the bus to report the daemon's own
+unique name as `getpid()`. If it does not, the daemon prints `refusing to
+serve` and exits non-zero without owning `org.nostr.Signer`, and
+identification leaves every caller unidentified. When the bus supplies a
+pidfd, the PID it names in the daemon's namespace (`/proc/self/fdinfo`) must
+equal the attested PID; NIP-5F peers get the same check. A Grotto Flatpak is
+a client and approval UI: it talks to the host daemon with
+`--talk-name=org.nostr.Signer` and is trusted as the attested
+`flatpak:org.nostr.Grotto`. See
+[the design note](designs/grotto-flatpak-caller-identity-2026-12-27.md).
 
 **Limits of the model.** An unsandboxed process of the same user can also
 edit the grants file or ptrace other processes, so for those callers the
@@ -1192,7 +1207,7 @@ Requests exceeding the rate limit receive `org.nostr.Signer.Error.RateLimited`.
 
 2. **Verify process credentials**: On Linux, use `org.freedesktop.DBus.GetConnectionUnixProcessID` to get the PID, then verify `/proc/<pid>/exe` points to the expected binary.
 
-3. **Flatpak/Snap isolation**: When running in a sandbox, the signer should be on the host system with appropriate portal access.
+3. **Flatpak/Snap isolation**: The signer runs on the host. A daemon inside a Flatpak cannot resolve its callers and refuses to serve; sandboxed apps talk to the host signer with `--talk-name=org.nostr.Signer`.
 
 ### Permission Model
 

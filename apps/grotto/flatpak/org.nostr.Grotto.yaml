@@ -1,5 +1,8 @@
 # EXPERIMENTAL: not a release-supported signer. See ../packaging/flatpak/README.md.
-# Caller attestation, trusted approver, Secret portal, activation and browser gates open.
+# Trusted approver, Secret portal, activation and browser gates open.
+# Client and approval UI only: the signer daemon (org.nostr.Signer) runs on the
+# host from the native package. A daemon inside the sandbox cannot identify host
+# callers and refuses to serve (docs/designs/grotto-flatpak-caller-identity-2026-12-27.md).
 # Flatpak manifest for Grotto
 # Build with: flatpak-builder --user --install build-dir org.nostr.Grotto.yaml
 #
@@ -20,8 +23,9 @@ finish-args:
   - --socket=wayland
   # Secret Service access (GNOME Keyring/libsecret) for secure key storage
   - --talk-name=org.freedesktop.secrets
-  # Own the org.nostr.Signer D-Bus name for NIP-55L interface
-  - --own-name=org.nostr.Signer
+  # The host signer daemon (NIP-55L): approvals, grants, key operations.
+  # It identifies this UI as flatpak:org.nostr.Grotto through the D-Bus proxy.
+  - --talk-name=org.nostr.Signer
   # Network access for Nostr relay connections (NIP-46 bunker, profile fetching)
   - --share=network
   # GSettings/DConf access for persistent settings
@@ -59,7 +63,7 @@ modules:
   - ../../../packaging/flatpak/modules/jansson.yml
   - ../../../packaging/flatpak/modules/libwebsockets.yml
 
-  # Grotto and grotto-daemon, built with the flags every release job uses
+  # Grotto, built with the flags every release job uses
   # (scripts/ci/configure-release.sh) and the in-tree nostrdb/nsync submodules.
   - name: grotto
     buildsystem: simple
@@ -69,10 +73,14 @@ modules:
       # Install the app subtree, including panels, private DSOs, locales and RPATHs.
       - cmake --install build/apps/grotto
       - glib-compile-schemas /app/share/glib-2.0/schemas/
-      # D-Bus service file (Flatpak-specific with /app/bin path)
-      - install -Dm644 apps/grotto/flatpak/org.nostr.Signer.service /app/share/dbus-1/services/org.nostr.Signer.service
       # The desktop file is D-Bus activatable: export its service too.
       - install -Dm644 build/apps/grotto/org.nostr.Grotto.service /app/share/dbus-1/services/org.nostr.Grotto.service
+    # No signer daemon in the sandbox (nostrc-l1azx): it could not identify
+    # host callers, and Flatpak would not export its activation file anyway.
+    cleanup:
+      - /bin/grotto-daemon
+      - /share/dbus-1/services/org.nostr.Signer.service
+      - /share/systemd/user/grotto-daemon.service
     sources:
       - type: dir
         path: ../../..

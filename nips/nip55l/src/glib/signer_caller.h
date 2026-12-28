@@ -170,7 +170,23 @@ void          signer_caller_sibling_clear(SignerCallerSibling *s);
  * path still names that file now. */
 gboolean      signer_caller_sibling_matches(const SignerCaller *c, const SignerCallerSibling *s);
 
+/* Bus PIDs name processes in this process's /proc only if the bus knows
+ * this process as getpid(): same PID namespace, no proxy relaying the
+ * connection (nostrc-l1azx). A daemon inside a Flatpak sandbox (behind
+ * xdg-dbus-proxy) or in another PID namespace fails this and would resolve
+ * callers against unrelated local processes, so signer_export refuses to
+ * serve and identification leaves every caller unidentified. Linux only;
+ * TRUE elsewhere (macOS buses attest no PIDs: see `unattested`). Blocking
+ * (one round trip); a positive result is cached on @bus. */
+gboolean      signer_caller_bus_pids_local(GDBusConnection *bus, GError **error);
+/* PID of the process @pidfd refers to, in this process's PID namespace
+ * (/proc/self/fdinfo "Pid:"): 0 = not visible here, -1 = exited or unknown.
+ * A bus or peer pidfd must name the attested PID, else the caller is
+ * unidentified. */
+gint64        signer_caller_pidfd_pid(gint pidfd);
+
 /* ---- pure helpers (exposed for tests) ---- */
+gint64        signer_caller_parse_fdinfo_pid(const gchar *fdinfo);
 gchar        *signer_caller_parse_flatpak_info(const gchar *keyfile_data);
 gchar        *signer_caller_parse_cgroup(const gchar *cgroup_data, SignerCallerKind *kind);
 /* Principal for the resolved parts, or NULL if it cannot be an ACL key

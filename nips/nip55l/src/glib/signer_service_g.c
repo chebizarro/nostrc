@@ -718,6 +718,14 @@ guint signer_pending_count(void){
 
 guint signer_export(GDBusConnection *conn, const char *object_path) {
   if (signer_skel) return 1;
+  /* nostrc-l1azx: a daemon that cannot resolve bus PIDs here (Flatpak sandbox,
+   * another PID namespace) could identify no caller and no approval UI, and
+   * would hold org.nostr.Signer away from a working host signer. */
+  g_autoptr(GError) ns_err = NULL;
+  if (!signer_caller_bus_pids_local(conn, &ns_err)) {
+    g_printerr("nostr-signer: refusing to serve: %s\n", ns_err->message);
+    return 0;
+  }
   /* Pin the approval UI next to this executable before any caller is seen. */
   (void)signer_caller_approver_sibling();
   signer_skel = nostr_signer_skeleton_new();

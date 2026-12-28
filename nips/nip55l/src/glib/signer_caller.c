@@ -622,6 +622,79 @@ proc_start_time(guint32 pid)
 #endif
 }
 
+gint64
+signer_caller_parse_fdinfo_pid(const gchar *fdinfo)
+{
+  if (!fdinfo) return -1;
+  g_auto(GStrv) lines = g_strsplit(fdinfo, "\n", -1);
+  for (guint i = 0; lines[i]; i++) {
+    if (!g_str_has_prefix(lines[i], "Pid:")) continue;
+    const gchar *v = lines[i] + 4;
+    while (*v == ' ' || *v == '\t') v++;
+    gint64 pid;
+    if (!g_ascii_string_to_signed(v, 10, -1, G_MAXINT32, &pid, NULL)) return -1;
+    return pid;
+  }
+  return -1;
+}
+
+gint64
+signer_caller_pidfd_pid(gint pidfd)
+{
+#ifdef __linux__
+  if (pidfd < 0) return -1;
+  g_autofree gchar *path = g_strdup_printf("/proc/self/fdinfo/%d", pidfd);
+  g_autofree gchar *data = NULL;
+  if (!g_file_get_contents(path, &data, NULL, NULL)) return -1;
+  return signer_caller_parse_fdinfo_pid(data);
+#else
+  (void)pidfd;
+  return -1;
+#endif
+}
+
+#define BUS_PIDS_LOCAL_KEY "nip55l-bus-pids-local"
+
+gboolean
+signer_caller_bus_pids_local(GDBusConnection *bus, GError **error)
+{
+#ifndef __linux__
+  (void)bus; (void)error;
+  return TRUE;
+#else
+  g_return_val_if_fail(G_IS_DBUS_CONNECTION(bus), FALSE);
+  if (g_object_get_data(G_OBJECT(bus), BUS_PIDS_LOCAL_KEY)) return TRUE;
+  const gchar *self = g_dbus_connection_get_unique_name(bus);
+  const gchar *hint = g_file_test("/.flatpak-info", G_FILE_TEST_EXISTS)
+      ? " This process runs inside a Flatpak sandbox: run the signer on the host (native package)."
+      : "";
+  GError *err = NULL;
+  g_autoptr(GVariant) r = NULL;
+  if (self)
+    r = g_dbus_connection_call_sync(bus, "org.freedesktop.DBus", "/org/freedesktop/DBus",
+        "org.freedesktop.DBus", "GetConnectionUnixProcessID", g_variant_new("(s)", self),
+        G_VARIANT_TYPE("(u)"), G_DBUS_CALL_FLAGS_NONE, 5000, NULL, &err);
+  if (!r) {
+    g_set_error(error, G_IO_ERROR, G_IO_ERROR_NOT_SUPPORTED,
+                "the bus does not report this process's PID (%s), so no caller can be "
+                "identified.%s", err ? err->message : "no unique name", hint);
+    g_clear_error(&err);
+    return FALSE;
+  }
+  guint32 pid = 0;
+  g_variant_get(r, "(u)", &pid);
+  if (pid != (guint32)getpid()) {
+    g_set_error(error, G_IO_ERROR, G_IO_ERROR_NOT_SUPPORTED,
+                "the bus knows this process as PID %u, but it is PID %d here: the bus is in "
+                "another PID namespace or behind a proxy, so caller PIDs cannot be resolved.%s",
+                pid, (int)getpid(), hint);
+    return FALSE;
+  }
+  g_object_set_data(G_OBJECT(bus), BUS_PIDS_LOCAL_KEY, GINT_TO_POINTER(1));
+  return TRUE;
+#endif
+}
+
 static void
 clear_identity(SignerCaller *c)
 {
@@ -683,6 +756,20 @@ identify(GDBusConnection *bus, const gchar *sender)
   }
   g_clear_object(&fds);
   c->same_uid = have_uid && uid == (guint32)getuid();
+#ifdef __linux__
+  /* A PID from a bus in another namespace (or via a proxy) names some other
+   * local process, if any: leave the caller unidentified (nostrc-l1azx). */
+  if (c->same_uid && have_pid && c->pid > 0 && !signer_caller_bus_pids_local(bus, &err)) {
+    static gboolean warned_ns;
+    if (!warned_ns) {
+      warned_ns = TRUE;
+      g_warning("nostr-signer: every caller is unidentified: %s", err->message);
+    }
+    g_clear_error(&err);
+    have_pid = FALSE;
+    c->pid = 0; /* meaningless here: nothing may act on it */
+  }
+#endif
 #ifndef __linux__
   if (c->same_uid && (!have_pid || c->pid == 0)) {
     static gboolean noted;
@@ -701,9 +788,10 @@ identify(GDBusConnection *bus, const gchar *sender)
     gboolean alive = TRUE;
 #ifdef __linux__
     if (pidfd >= 0) {
-      /* pidfd: the identity holds iff the process outlived the reads */
+      /* pidfd: the identity holds iff the process outlived the reads, and
+       * it is the process this namespace calls c->pid (nostrc-l1azx). */
       struct pollfd p = { .fd = pidfd, .events = POLLIN };
-      alive = poll(&p, 1, 0) == 0;
+      alive = poll(&p, 1, 0) == 0 && signer_caller_pidfd_pid(pidfd) == (gint64)c->pid;
     } else
 #endif
     {
@@ -747,7 +835,7 @@ signer_caller_for_peer(const gchar *label, gboolean have_uid, guint32 uid, guint
 #ifdef __linux__
     if (pidfd >= 0) {
       struct pollfd p = { .fd = pidfd, .events = POLLIN };
-      alive = poll(&p, 1, 0) == 0;
+      alive = poll(&p, 1, 0) == 0 && signer_caller_pidfd_pid(pidfd) == (gint64)pid;
     } else
 #endif
     {

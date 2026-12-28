@@ -104,6 +104,11 @@ key store returns `BACKEND` (D-Bus `Internal`). Secret keys enter through
 - **Principal** — derived from the D-Bus connection (`GetConnectionCredentials`
   + `/proc/<pid>`): `flatpak:<id>`, `app:<id>;exe:<path>`, `snap:<name>;exe:<path>`,
   `exe:<path>`; never from an argument (`src/glib/signer_caller.[ch]`).
+  On Linux the daemon serves only if the bus reports its own PID as
+  `getpid()`. Behind a proxy (inside a Flatpak) or in another PID namespace
+  it refuses to export, because bus PIDs would name unrelated local
+  processes. A bus pidfd must also name the attested PID. The signer
+  therefore runs on the host; a sandboxed Grotto is a client.
 - **Web origins** — an `app_id` like `https://site` is the principal only when
   the caller is the installed `nostr-signer-webext-host` (path + inode); from
   anyone else it is an unverified label. Same rule as the wallet agent.
