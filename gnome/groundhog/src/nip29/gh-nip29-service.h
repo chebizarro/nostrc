@@ -386,6 +386,11 @@ gboolean gh_nip29_room_page_history(GhNip29Room *room, GhConversation *conversat
  * descendants; when missing, the root has no row in the result. */
 GhMessage *gh_nip29_room_get_thread_message(GhNip29Room *, const gchar *id, GError **);
 GPtrArray *gh_nip29_room_list_thread(GhNip29Room *, const gchar *root, gboolean *partial, GError **);
+/* Local history: one exact stored event (single), or the bounded thread. */
+void gh_nip29_room_read_stored_thread_async(GhNip29Room *, const gchar *target, gboolean single,
+                                            GCancellable *, GAsyncReadyCallback, gpointer);
+GPtrArray *gh_nip29_room_read_stored_thread_finish(GhNip29Room *, GAsyncResult *,
+                                                  gboolean *partial, GError **);
 void gh_nip29_room_load_thread_async(GhNip29Room *, const gchar *root, GCancellable *,
                                       GAsyncReadyCallback, gpointer);
 gboolean gh_nip29_room_load_thread_finish(GhNip29Room *, GAsyncResult *, GError **);

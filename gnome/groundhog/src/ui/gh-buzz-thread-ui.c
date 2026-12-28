@@ -24,9 +24,9 @@ typedef struct {
   GtkButton *load;
   GtkLabel *target, *status, *send_status, *typing;
   GPtrArray *shown;
-  GCancellable *read, *pane_scope;
+  GCancellable *read, *local_read, *pane_scope;
   guint refresh;
-  gboolean closed, root_available, partial, remote_partial;
+  gboolean closed, root_available, partial, remote_partial, focus_pending;
 } ThreadPane;
 
 static ThreadPane *
@@ -44,6 +44,9 @@ thread_pane_free(gpointer data)
   if (pane->read)
     g_cancellable_cancel(pane->read);
   g_clear_object(&pane->read);
+  if (pane->local_read)
+    g_cancellable_cancel(pane->local_read);
+  g_clear_object(&pane->local_read);
   g_cancellable_cancel(pane->pane_scope);
   g_clear_object(&pane->pane_scope);
   g_clear_object(&pane->room);
@@ -209,14 +212,26 @@ sync_thread_read(AdwDialog *dialog)
   }
 }
 
+static void focus_thread(AdwDialog *dialog);
+
 static void
-refresh(AdwDialog *dialog)
+local_thread_ready(GObject *source, GAsyncResult *result, gpointer data)
 {
-  ThreadPane *pane = thread_pane(dialog);
-  if (pane->closed)
-    return;
+  GWeakRef *weak = data;
+  g_autoptr(AdwDialog) dialog = g_weak_ref_get(weak);
+  g_weak_ref_clear(weak);
+  g_free(weak);
   g_autoptr(GError) error = NULL;
-  g_autoptr(GPtrArray) rows = gh_nip29_room_list_thread(pane->room, pane->root, &pane->partial, &error);
+  gboolean partial = FALSE;
+  g_autoptr(GPtrArray) rows =
+    gh_nip29_room_read_stored_thread_finish(GH_NIP29_ROOM(source), result, &partial, &error);
+  if (!dialog)
+    return;
+  ThreadPane *pane = thread_pane(dialog);
+  if (pane->closed || pane->local_read != g_task_get_cancellable(G_TASK(result)))
+    return;
+  g_clear_object(&pane->local_read);
+  pane->partial = partial;
   GtkWidget *child;
   while ((child = gtk_widget_get_first_child(GTK_WIDGET(pane->messages))))
     gtk_list_box_remove(pane->messages, child);
@@ -234,12 +249,34 @@ refresh(AdwDialog *dialog)
     append_message(pane, g_ptr_array_index(rows, i), dialog);
   g_clear_pointer(&pane->shown, g_ptr_array_unref);
   pane->shown = g_steal_pointer(&rows);
+  if (pane->focus_pending && gtk_widget_get_mapped(GTK_WIDGET(dialog)) &&
+      adw_dialog_get_focus(dialog) == GTK_WIDGET(pane->load))
+    focus_thread(dialog);
   sync_thread_read(dialog);
   sync_composer(pane);
   sync_typing(dialog);
   gtk_label_set_text(pane->status, pane->read ? _("Loading thread history…") :
     error ? _("Could not read this thread") :
     pane->partial || pane->remote_partial ? _("Some thread history is unavailable") : "");
+}
+
+static void
+refresh(AdwDialog *dialog)
+{
+  ThreadPane *pane = thread_pane(dialog);
+  if (pane->closed)
+    return;
+  /* Access/archival changes take effect before the SQL read returns. */
+  sync_composer(pane);
+  sync_typing(dialog);
+  if (pane->local_read)
+    g_cancellable_cancel(pane->local_read);
+  g_clear_object(&pane->local_read);
+  pane->local_read = g_cancellable_new();
+  GWeakRef *weak = g_new0(GWeakRef, 1);
+  g_weak_ref_init(weak, dialog);
+  gh_nip29_room_read_stored_thread_async(pane->room, pane->root, FALSE, pane->local_read,
+                                        local_thread_ready, weak);
 }
 
 static gboolean
@@ -263,6 +300,12 @@ messages_changed(GListModel *model, guint at, guint removed, guint added, AdwDia
     const gchar *parent = gh_message_get_buzz_parent(m);
     for (guint j = 0; parent && !relevant && pane->shown && j < pane->shown->len; j++)
       relevant = g_str_equal(parent, gh_message_get_rumor_id(g_ptr_array_index(pane->shown, j)));
+  }
+  if (removed && !pane->closed) {
+    pane->root_available = FALSE;
+    sync_composer(pane);
+    if (pane->local_read)
+      g_cancellable_cancel(pane->local_read);
   }
   if (relevant && !pane->closed && !pane->refresh)
     pane->refresh = g_idle_add(refresh_idle, dialog);
@@ -374,8 +417,10 @@ focus_thread(AdwDialog *dialog)
   for (GtkWidget *row = gtk_widget_get_first_child(GTK_WIDGET(pane->messages)); row;
        row = gtk_widget_get_next_sibling(row)) {
     if (pane->focus_id && g_strcmp0(pane->focus_id, g_object_get_data(G_OBJECT(row), "event-id")) == 0 &&
-        gtk_widget_grab_focus(row))
+        gtk_widget_grab_focus(row)) {
+      pane->focus_pending = FALSE;
       return;
+    }
   }
   gtk_widget_grab_focus(GTK_WIDGET(pane->load));
 }
@@ -386,6 +431,7 @@ gh_buzz_thread_ui_focus_message(AdwDialog *dialog, const gchar *id)
   ThreadPane *pane = thread_pane(dialog);
   g_free(pane->focus_id);
   pane->focus_id = g_strdup(id);
+  pane->focus_pending = id != NULL;
 }
 
 void
@@ -395,6 +441,8 @@ gh_buzz_thread_ui_cancel(AdwDialog *dialog)
   if (!pane)
     return;
   pane->closed = TRUE;
+  if (pane->local_read)
+    g_cancellable_cancel(pane->local_read);
   g_cancellable_cancel(pane->pane_scope);
   if (pane->read)
     g_cancellable_cancel(pane->read);

@@ -472,6 +472,36 @@ open_thread(GSimpleAction *action, GVariant *target, gpointer data)
 }
 
 static void
+edit_message_loaded(GObject *source, GAsyncResult *result, gpointer data)
+{
+  GWeakRef *request = data;
+  g_autoptr(GhWindow) window = g_weak_ref_get(request);
+  g_weak_ref_clear(request);
+  g_free(request);
+  GhNip29Room *room = GH_NIP29_ROOM(source);
+  g_autoptr(GPtrArray) rows = gh_nip29_room_read_stored_thread_finish(room, result, NULL, NULL);
+  if (!window || g_object_get_data(G_OBJECT(window), "gh-buzz-edit-read") !=
+                 g_task_get_cancellable(G_TASK(result)))
+    return;
+  g_object_set_data(G_OBJECT(window), "gh-buzz-edit-read", NULL);
+  if (!rows || !rows->len)
+    return;
+  Ui *ui = ui_of(window);
+  GhConversation *selected = gh_sidebar_page_get_selected(gh_window_get_sidebar(window));
+  if (!ui || ui->room != room || !ui->room_workspace || !selected ||
+      !gh_nip29_room_get_buzz_access(room) || gh_nip29_room_get_buzz_read_only(room) ||
+      g_strcmp0(gh_nip29_room_get_room_id(room), gh_conversation_get_room_id(selected)))
+    return;
+  GhMessage *message = g_ptr_array_index(rows, 0);
+  if (!gh_message_can_buzz_edit(message))
+    return;
+  close_edit_dialog(ui);
+  AdwDialog *dialog = gh_buzz_edit_ui_new(ui->room_workspace, room, message);
+  g_weak_ref_set(&ui->edit_dialog, dialog);
+  adw_dialog_present(dialog, GTK_WIDGET(window));
+}
+
+static void
 open_edit(GSimpleAction *action, GVariant *target, gpointer data)
 {
   (void)action;
@@ -485,13 +515,14 @@ open_edit(GSimpleAction *action, GVariant *target, gpointer data)
       g_strcmp0(room_id, gh_nip29_room_get_room_id(ui->room)) ||
       g_strcmp0(room_id, gh_conversation_get_room_id(selected)))
     return;
-  g_autoptr(GhMessage) message = gh_nip29_room_get_thread_message(ui->room, id, NULL);
-  if (!message || !gh_message_can_buzz_edit(message))
-    return;
-  close_edit_dialog(ui);
-  AdwDialog *dialog = gh_buzz_edit_ui_new(ui->room_workspace, ui->room, message);
-  g_weak_ref_set(&ui->edit_dialog, dialog);
-  adw_dialog_present(dialog, GTK_WIDGET(window));
+  GWeakRef *request = g_new0(GWeakRef, 1);
+  g_weak_ref_init(request, window);
+  GCancellable *previous = g_object_get_data(G_OBJECT(window), "gh-buzz-edit-read");
+  if (previous)
+    g_cancellable_cancel(previous);
+  GCancellable *cancel = g_cancellable_new();
+  g_object_set_data_full(G_OBJECT(window), "gh-buzz-edit-read", cancel, g_object_unref);
+  gh_nip29_room_read_stored_thread_async(ui->room, id, TRUE, cancel, edit_message_loaded, request);
 }
 
 static void

@@ -127,6 +127,38 @@ forum_edit(GhBuzzWorkspace *workspace, GhNip29Room *room, GhConversation *model,
   g_free(edit.wait.review_body);
 }
 
+typedef struct {
+  GPtrArray *rows;
+  GError *error;
+  gboolean done, partial;
+} ForumThreadResult;
+
+static void
+forum_thread_ready(GObject *source, GAsyncResult *result, gpointer data)
+{
+  ForumThreadResult *thread = data;
+  thread->rows = gh_nip29_room_read_stored_thread_finish(GH_NIP29_ROOM(source), result,
+                                                        &thread->partial, &thread->error);
+  thread->done = TRUE;
+}
+
+static gboolean
+forum_thread_done(gpointer data)
+{
+  return ((ForumThreadResult *)data)->done;
+}
+
+static int
+deny_owner_thread_reads(void *data, int action, const char *table, const char *column,
+                        const char *db, const char *trigger)
+{
+  (void)data;
+  (void)column;
+  (void)db;
+  (void)trigger;
+  return action == SQLITE_READ && g_strcmp0(table, "messages") == 0 ? SQLITE_DENY : SQLITE_OK;
+}
+
 static void
 buzz_test_forum(gconstpointer worker)
 {
@@ -199,10 +231,17 @@ buzz_test_forum(gconstpointer worker)
   g_assert_cmpstr(gh_message_get_buzz_root(message), ==, root);
   g_assert_cmpuint(gh_message_count_buzz_attachments(message), ==, 1);
   g_assert_null(nip29_last_received(&f.relay, 9));
-  gboolean partial = FALSE;
-  g_autoptr(GPtrArray) rows = gh_nip29_room_list_thread(room, root, &partial, &error);
-  g_assert_no_error(error);
-  g_assert_false(partial);
+  ForumThreadResult thread = { 0 };
+  sqlite3 *owner = gh_store_get_db(f.core.store);
+  if (worker)
+    g_assert_cmpint(sqlite3_set_authorizer(owner, deny_owner_thread_reads, NULL), ==, SQLITE_OK);
+  gh_nip29_room_read_stored_thread_async(room, root, FALSE, NULL, forum_thread_ready, &thread);
+  gh_test_spin_until(forum_thread_done, &thread);
+  if (worker)
+    g_assert_cmpint(sqlite3_set_authorizer(owner, NULL, NULL), ==, SQLITE_OK);
+  g_assert_no_error(thread.error);
+  g_assert_false(thread.partial);
+  g_autoptr(GPtrArray) rows = thread.rows;
   g_assert_cmpuint(rows->len, ==, 2);
 
   g_assert_null(gh_nip29_room_send_thread_reply(foreign, root, root, "wrong room", FALSE, NULL));

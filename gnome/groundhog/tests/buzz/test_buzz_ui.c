@@ -678,6 +678,7 @@ test_buzz_ui(void)
   gh_composer_set_text(composer, "Regular draft");
   g_assert_true(gtk_widget_activate_action(GTK_WIDGET(view), "win.buzz-edit", "(ss)",
     gh_conversation_get_room_id(conversation), sent_id));
+  UI_WAIT(adw_application_window_get_visible_dialog(ADW_APPLICATION_WINDOW(window)) != NULL);
   AdwDialog *edit = buzz_dialog(window);
   g_assert_cmpstr(adw_dialog_get_title(edit), ==, "Edit Message");
   GtkWidget *edit_draft = buzz_widget(GTK_WIDGET(edit), "edit_draft");
@@ -693,6 +694,7 @@ test_buzz_ui(void)
   f.relay.buzz_edit_head_json = edit_head;
   g_assert_true(gtk_widget_activate_action(GTK_WIDGET(view), "win.buzz-edit", "(ss)",
     gh_conversation_get_room_id(conversation), sent_id));
+  UI_WAIT(adw_application_window_get_visible_dialog(ADW_APPLICATION_WINDOW(window)) != NULL);
   edit = buzz_dialog(window);
   edit_draft = buzz_widget(GTK_WIDGET(edit), "edit_draft");
   gtk_text_buffer_set_text(gtk_text_view_get_buffer(GTK_TEXT_VIEW(edit_draft)), "<b>Edited text</b>", -1);
@@ -898,7 +900,9 @@ test_buzz_ui(void)
     workflow_id, gh_message_get_rumor_id(first), nip29_event_id(archived_reply));
   f.relay.buzz_read_sidebar = archived_sidebar;
   gh_buzz_workspace_refresh_read_state(workspace);
-  UI_WAIT(read_mentions_are(workspace, 11));
+  /* The sidebar can publish before its queued channel refresh completes.
+   * Count only traffic caused after the search starts. */
+  UI_WAIT(read_mentions_are(workspace, 11) && !gh_buzz_workspace_read_sync_pending(workspace));
   guint before_search_gets = f.relay.buzz_read_gets;
   guint before_search_posts = f.relay.buzz_read_posts;
   guint64 before_search_read_seq = gh_conversation_get_read_seq(conversation);
@@ -1136,6 +1140,7 @@ test_buzz_ui(void)
   g_assert_cmpstr(adw_dialog_get_title(dm_thread), ==, "Thread");
   GtkWidget *dm_draft = buzz_widget(GTK_WIDGET(dm_thread), "thread_draft");
   gtk_editable_set_text(GTK_EDITABLE(dm_draft), "Reply in the private thread");
+  UI_WAIT(gtk_widget_is_sensitive(buzz_widget(GTK_WIDGET(dm_thread), "thread_send")));
   g_signal_emit_by_name(buzz_widget(GTK_WIDGET(dm_thread), "thread_send"), "clicked");
   UI_WAIT(g_list_model_get_n_items(G_LIST_MODEL(selected_dm)) == 2);
   g_autoptr(GhMessage) dm_echo = g_list_model_get_item(G_LIST_MODEL(selected_dm), 0);

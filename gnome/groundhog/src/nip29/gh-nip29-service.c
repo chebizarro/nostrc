@@ -195,7 +195,8 @@ struct _GhNip29Room {
   gboolean private_;
   gboolean restricted;
   GhNip29MemberList members;
-  guint save_idle;
+  guint save_idle, saves_pending;
+  GCancellable *save_cancel;
   gboolean listed, buzz_managed, buzz_access, buzz_read_only, buzz_archived, buzz_guest, buzz_dm;
   gboolean buzz_edit_incomplete;
   GCancellable *buzz_edit_lookup;
@@ -624,6 +625,66 @@ room_record(GhNip29Room *room)
   return json_to_string(root, FALSE);
 }
 
+typedef struct {
+  GhNip29Room *room;    /* accessed only on the owner context */
+  GCancellable *cancel;
+  gchar *relay, *group, *relay_pubkey, *record, *title;
+  gint64 conversation_id;
+} RoomSave;
+
+static gboolean
+write_room_save(GhStore *store, gpointer data, GError **error)
+{
+  RoomSave *save = data;
+  return !g_cancellable_set_error_if_cancelled(save->cancel, error) &&
+    gh_store_nip29_save_room_snapshot(store, save->relay, save->group, save->relay_pubkey,
+                                     save->record, save->title, &save->conversation_id, error);
+}
+
+static void
+room_save_done(gpointer data, const GError *error)
+{
+  RoomSave *save = data;
+  GhNip29Room *room = save->room;
+  room->saves_pending--;
+  if (!room->service || g_cancellable_is_cancelled(save->cancel))
+    return;
+  if (error) {
+    if (!g_error_matches(error, G_IO_ERROR, G_IO_ERROR_CANCELLED))
+      g_warning("Groundhog could not save a group: %s", error->message);
+  } else {
+    room->conversation_id = save->conversation_id;
+  }
+}
+
+static void
+room_save_free(gpointer data)
+{
+  RoomSave *save = data;
+  g_object_unref(save->room);
+  g_object_unref(save->cancel);
+  g_free(save->relay);
+  g_free(save->group);
+  g_free(save->relay_pubkey);
+  g_free(save->record);
+  g_free(save->title);
+  g_free(save);
+}
+
+static void
+room_save_sync(GhNip29Room *room)
+{
+  g_autofree gchar *record = room_record(room);
+  g_autoptr(GError) error = NULL;
+  gint64 conversation_id = 0;
+  if (!gh_store_nip29_save_room_snapshot(room->service->store, room_relay(room), room_group_id(room),
+                                         room->relay_pubkey, record, room->name, &conversation_id,
+                                         &error))
+    g_warning("Groundhog could not save a group: %s", error->message);
+  else
+    room->conversation_id = conversation_id;
+}
+
 static gboolean
 room_save_now(gpointer data)
 {
@@ -632,15 +693,22 @@ room_save_now(gpointer data)
   GhNip29Service *self = room->service;
   if (!self || !self->store)
     return G_SOURCE_REMOVE;
-  g_autofree gchar *record = room_record(room);
-  g_autoptr(GError) error = NULL;
-  gint64 conversation_id = 0;
-  if (!gh_store_nip29_save_room_snapshot(self->store, room_relay(room), room_group_id(room),
-                                 room->relay_pubkey, record, room->name, &conversation_id,
-                                 &error))
-    g_warning("Groundhog could not save a group: %s", error->message);
-  else
-    room->conversation_id = conversation_id;
+  if (!gh_store_has_worker(self->store) || room->conversation_id <= 0) {
+    room_save_sync(room);
+    return G_SOURCE_REMOVE;
+  }
+  if (!room->save_cancel)
+    room->save_cancel = g_cancellable_new();
+  RoomSave *save = g_new0(RoomSave, 1);
+  save->room = g_object_ref(room);
+  save->cancel = g_object_ref(room->save_cancel);
+  save->relay = g_strdup(room_relay(room));
+  save->group = g_strdup(room_group_id(room));
+  save->relay_pubkey = g_strdup(room->relay_pubkey);
+  save->record = room_record(room);
+  save->title = g_strdup(room->name);
+  room->saves_pending++;
+  gh_store_submit_metadata(self->store, write_room_save, room_save_done, save, room_save_free);
   return G_SOURCE_REMOVE;
 }
 
@@ -655,13 +723,29 @@ room_save(GhNip29Room *room)
 }
 
 static void
+room_save_cancel(GhNip29Room *room)
+{
+  if (room->save_idle) {
+    g_source_remove(room->save_idle);
+    room->save_idle = 0;
+  }
+  if (room->save_cancel) {
+    g_cancellable_cancel(room->save_cancel);
+    g_clear_object(&room->save_cancel);
+  }
+}
+
+static void
 room_save_flush(GhNip29Room *room)
 {
-  if (!room->save_idle)
+  if (!room->save_idle && !room->saves_pending)
     return;
-  g_source_remove(room->save_idle); /* drops the source's reference, not the room */
-  room->save_idle = 0;
-  room_save_now(room);
+  /* Retirement and the first outbox operation need a durable final record
+   * before closing or using the room. Cancel queued snapshots first: a
+   * worker that already leased the writer precedes this final transaction. */
+  room_save_cancel(room);
+  if (room->service && room->service->store)
+    room_save_sync(room);
 }
 
 static void
@@ -1440,32 +1524,42 @@ workflow_pin_for_room(const gchar *room_id, gpointer data)
 }
 
 static GhMessage *
+decode_room_message(const gchar *account, const gchar *relay, const gchar *room_id,
+                    const gchar *pin, gboolean managed, gboolean forum, gboolean stream,
+                    gint64 now, const gchar *json, const gchar *verified_id, GError **error)
+{
+  GhMessage *message;
+  if (verified_id)
+    message = gh_message_new_from_verified_group_event(account, relay,
+      json, verified_id, managed, pin, error);
+  else if (managed)
+    message = gh_message_new_from_managed_buzz_event(account, relay,
+      json, pin, error);
+  else
+    message = gh_message_new_from_nip29_event(account, relay, json, error);
+  if (!managed)
+    return message;
+  gint kind = message ? gh_message_get_kind(message) : 0;
+  gboolean forum_message = kind == GH_BUZZ_KIND_FORUM_POST || kind == GH_BUZZ_KIND_FORUM_COMMENT;
+  if (message && (g_strcmp0(gh_message_get_room_id(message), room_id) != 0 ||
+      (forum_message && (gh_message_get_created_at(message) >
+         now + GH_NIP29_MAX_FUTURE_SKEW_SECONDS ||
+       (!forum && (kind == GH_BUZZ_KIND_FORUM_COMMENT || !stream)))))) {
+    g_clear_object(&message);
+    g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_INVALID_DATA, "Group message has the wrong scope");
+  }
+  return message;
+}
+
+static GhMessage *
 room_new_message_with_id(GhNip29Room *room, const gchar *json, const gchar *verified_id,
                          GError **error)
 {
   const gchar *pin = room->buzz_managed
     ? workflow_pin_for_room(room->room_id, room->service) : NULL;
-  GhMessage *message;
-  if (verified_id)
-    message = gh_message_new_from_verified_group_event(room->service->account, room_relay(room),
-      json, verified_id, room->buzz_managed, pin, error);
-  else if (room->buzz_managed)
-    message = gh_message_new_from_managed_buzz_event(room->service->account, room_relay(room),
-      json, pin, error);
-  else
-    message = gh_message_new_from_nip29_event(room->service->account, room_relay(room), json, error);
-  if (!room->buzz_managed)
-    return message;
-  gint kind = message ? gh_message_get_kind(message) : 0;
-  gboolean forum_message = kind == GH_BUZZ_KIND_FORUM_POST || kind == GH_BUZZ_KIND_FORUM_COMMENT;
-  if (message && (g_strcmp0(gh_message_get_room_id(message), room->room_id) != 0 ||
-      (forum_message && (gh_message_get_created_at(message) >
-         now_unix(room->service) + GH_NIP29_MAX_FUTURE_SKEW_SECONDS ||
-       (!room->buzz_forum && (kind == GH_BUZZ_KIND_FORUM_COMMENT || !room->buzz_stream)))))) {
-    g_clear_object(&message);
-    g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_INVALID_DATA, "Group message has the wrong scope");
-  }
-  return message;
+  return decode_room_message(room->service->account, room_relay(room), room->room_id, pin,
+    room->buzz_managed, room->buzz_forum, room->buzz_stream, now_unix(room->service),
+    json, verified_id, error);
 }
 
 static GhMessage *
@@ -2741,10 +2835,7 @@ room_discard_now(gpointer data)
   GhNip29Service *self = room->service;
   if (!self || room->join != GH_NIP29_JOIN_NONE)
     return G_SOURCE_REMOVE;
-  if (room->save_idle) {
-    g_source_remove(room->save_idle);
-    room->save_idle = 0;
-  }
+  room_save_cancel(room);
   g_autoptr(GError) error = NULL;
   if (room->conversation_id > 0 && self->store &&
       (!gh_store_nip29_delete_group(self->store, room->conversation_id, &error) ||
@@ -3707,21 +3798,40 @@ gh_nip29_room_enqueue_buzz_edit(GhNip29Room *room, const NostrEvent *original,
   return op;
 }
 
-static GhMessage *
-thread_row_message(GhNip29Room *room, const GhStoreNip29BuzzMessage *row, GError **error)
+typedef struct {
+  const gchar *account, *relay, *room_id, *pin;
+  gboolean managed, forum, stream;
+  gint64 now, conversation_id;
+  GhConversationStore *model; /* owner-context compatibility path only */
+} ThreadStoreScope;
+
+static ThreadStoreScope
+thread_store_scope(GhNip29Room *room)
 {
-  if (!row || row->hidden || (row->expires_at > 0 && row->expires_at <= now_unix(room->service)))
+  GhNip29Service *self = room->service;
+  return (ThreadStoreScope){ .account = self->account, .relay = room_relay(room),
+    .room_id = room->room_id, .pin = workflow_pin_for_room(room->room_id, self),
+    .managed = room->buzz_managed, .forum = room->buzz_forum, .stream = room->buzz_stream,
+    .now = now_unix(self), .conversation_id = room->conversation_id, .model = self->conversations };
+}
+
+static GhMessage *
+thread_row_message(GhStore *store, const ThreadStoreScope *scope,
+                   const GhStoreNip29BuzzMessage *row, GError **error)
+{
+  if (!row || row->hidden || (row->expires_at > 0 && row->expires_at <= scope->now))
     return NULL;
-  GhMessage *message = room_new_message(room, row->raw_json, error);
+  GhMessage *message = decode_room_message(scope->account, scope->relay, scope->room_id, scope->pin,
+    scope->managed, scope->forum, scope->stream, scope->now, row->raw_json, NULL, error);
   if (!message)
     return NULL;
-  if (g_strcmp0(gh_message_get_room_id(message), room->room_id) != 0 ||
+  if (g_strcmp0(gh_message_get_room_id(message), scope->room_id) != 0 ||
       g_strcmp0(gh_message_get_rumor_id(message), row->event_id) != 0) {
     g_object_unref(message);
     g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_INVALID_DATA, "Invalid stored thread message");
     return NULL;
   }
-  GhConversation *conversation = gh_conversation_store_lookup(room->service->conversations, room->room_id);
+  GhConversation *conversation = scope->model ? gh_conversation_store_lookup(scope->model, scope->room_id) : NULL;
   GhMessage *listed = conversation ? gh_conversation_lookup_message(conversation, row->event_id) : NULL;
   if (listed) {
     if (!gh_message_is_signed(message) || gh_message_is_signed(listed)) {
@@ -3732,7 +3842,7 @@ thread_row_message(GhNip29Room *room, const GhStoreNip29BuzzMessage *row, GError
   }
   if (!row->body)
     gh_message_set_buzz_edit_unavailable(message, TRUE);
-  else if (!gh_buzz_edit_restore(room->service->store, room->conversation_id, message, error)) {
+  else if (!gh_buzz_edit_restore(store, scope->conversation_id, message, error)) {
     g_object_unref(message);
     return NULL;
   }
@@ -3749,7 +3859,8 @@ gh_nip29_room_get_thread_message(GhNip29Room *room, const gchar *id, GError **er
     return NULL;
   GhStoreNip29BuzzMessage *row = gh_store_nip29_get_buzz_message(room->service->store,
                                                               room->conversation_id, id, error);
-  GhMessage *message = thread_row_message(room, row, error);
+  ThreadStoreScope scope = thread_store_scope(room);
+  GhMessage *message = thread_row_message(room->service->store, &scope, row, error);
   if (row)
     gh_store_nip29_buzz_message_free(row);
   if (message && gh_message_get_buzz_edit_unavailable(message))
@@ -4502,40 +4613,40 @@ thread_order(gconstpointer a, gconstpointer b, gpointer data)
   return ta == tb ? g_strcmp0(ia, ib) : ta < tb ? -1 : 1;
 }
 
-GPtrArray *
-gh_nip29_room_list_thread(GhNip29Room *room, const gchar *root, gboolean *partial, GError **error)
+static GPtrArray *
+list_thread(GhStore *store, const ThreadStoreScope *scope, const gchar *root, gboolean *partial,
+            GError **error)
 {
-  g_return_val_if_fail(GH_IS_NIP29_ROOM(room) && root && partial, NULL);
   *partial = FALSE;
-  if (!room->service || !room->buzz_access)
-    return NULL;
   g_autoptr(GPtrArray) list = g_ptr_array_new_with_free_func(g_object_unref);
   g_autoptr(GPtrArray) queue = g_ptr_array_new_with_free_func(g_free);
   g_autoptr(GHashTable) visited = g_hash_table_new(g_str_hash, g_str_equal);
   g_ptr_array_add(queue, g_strdup(root));
   g_hash_table_add(visited, g_ptr_array_index(queue, 0));
-  g_autoptr(GhMessage) original = gh_nip29_room_get_thread_message(room, root, error);
+  g_autoptr(GhStoreNip29BuzzMessage) row =
+    gh_store_nip29_get_buzz_message(store, scope->conversation_id, root, error);
+  g_autoptr(GhMessage) original = thread_row_message(store, scope, row, error);
   if (error && *error)
     return NULL;
   if (original && !gh_message_get_buzz_parent(original) &&
-      (!room->buzz_forum || gh_message_get_kind(original) == GH_BUZZ_KIND_FORUM_POST))
+      (!scope->forum || gh_message_get_kind(original) == GH_BUZZ_KIND_FORUM_POST))
     g_ptr_array_add(list, g_steal_pointer(&original));
   else
     *partial = TRUE;
 
   /* Explicitly rooted replies may survive a deleted intermediate parent.
    * Seed those links from durable history, not just the loaded window. */
-  g_autoptr(GPtrArray) links = gh_store_nip29_list_buzz_root_links(room->service->store,
-    room->conversation_id, root, THREAD_MAX_ROWS, error);
+  g_autoptr(GPtrArray) links = gh_store_nip29_list_buzz_root_links(store,
+    scope->conversation_id, root, THREAD_MAX_ROWS, error);
   if (!links)
     return NULL;
   *partial |= links->len == THREAD_MAX_ROWS;
   for (guint i = 0; i < links->len && queue->len < THREAD_MAX_ROWS; i++) {
     const GhStoreNip29BuzzMessage *row = g_ptr_array_index(links, i);
-    g_autoptr(GhMessage) m = thread_row_message(room, row, error);
+    g_autoptr(GhMessage) m = thread_row_message(store, scope, row, error);
     if (error && *error)
       return NULL;
-    if (m && (!room->buzz_forum || gh_message_get_kind(m) == GH_BUZZ_KIND_FORUM_COMMENT) &&
+    if (m && (!scope->forum || gh_message_get_kind(m) == GH_BUZZ_KIND_FORUM_COMMENT) &&
         g_strcmp0(root, gh_message_get_buzz_root(m)) == 0 &&
         !g_hash_table_contains(visited, row->event_id)) {
       gchar *key = g_strdup(row->event_id);
@@ -4551,16 +4662,16 @@ gh_nip29_room_list_thread(GhNip29Room *room, const gchar *root, gboolean *partia
     gboolean more = FALSE;
     do {
       pages++;
-      g_autoptr(GPtrArray) rows = gh_store_nip29_list_buzz_children(room->service->store,
-        room->conversation_id, anchor, after, THREAD_PAGE, &more, error);
+      g_autoptr(GPtrArray) rows = gh_store_nip29_list_buzz_children(store,
+        scope->conversation_id, anchor, after, THREAD_PAGE, &more, error);
       if (!rows)
         return NULL;
       for (guint j = 0; j < rows->len && queue->len < THREAD_MAX_ROWS; j++) {
         const GhStoreNip29BuzzMessage *row = g_ptr_array_index(rows, j);
-        g_autoptr(GhMessage) m = thread_row_message(room, row, error);
+        g_autoptr(GhMessage) m = thread_row_message(store, scope, row, error);
         if (error && *error)
           return NULL;
-        if (!m || (room->buzz_forum && gh_message_get_kind(m) != GH_BUZZ_KIND_FORUM_COMMENT) ||
+        if (!m || (scope->forum && gh_message_get_kind(m) != GH_BUZZ_KIND_FORUM_COMMENT) ||
             !thread_child(m, root, anchor) || g_hash_table_contains(visited, row->event_id))
           continue;
         gchar *key = g_strdup(row->event_id);
@@ -4583,6 +4694,171 @@ gh_nip29_room_list_thread(GhNip29Room *room, const gchar *root, gboolean *partia
   *partial |= queue->len == THREAD_MAX_ROWS || pages == THREAD_MAX_ROWS;
   g_ptr_array_sort_with_data(list, thread_order, (gpointer)root);
   return g_steal_pointer(&list);
+}
+
+GPtrArray *
+gh_nip29_room_list_thread(GhNip29Room *room, const gchar *root, gboolean *partial, GError **error)
+{
+  g_return_val_if_fail(GH_IS_NIP29_ROOM(room) && root && partial, NULL);
+  *partial = FALSE;
+  if (!room->service || !room->buzz_access)
+    return NULL;
+  ThreadStoreScope scope = thread_store_scope(room);
+  GPtrArray *rows = list_thread(room->service->store, &scope, root, partial, error);
+  if (rows && rows->len) {
+    GhMessage *message = g_ptr_array_index(rows, 0);
+    if (g_strcmp0(root, gh_message_get_rumor_id(message)) == 0 &&
+        gh_message_get_buzz_edit_unavailable(message))
+      room_recover_edit(room, root);
+  }
+  return rows;
+}
+
+typedef struct {
+  GTask *task;
+  ThreadStoreScope scope;
+  guint64 generation, managed_epoch;
+  gchar *account, *relay, *room_id, *pin, *target;
+  gboolean single, partial;
+  GPtrArray *rows;
+} ThreadStoreRead;
+
+static gboolean
+read_stored_thread(GhStore *store, gpointer data, GError **error)
+{
+  ThreadStoreRead *read = data;
+  if (g_cancellable_set_error_if_cancelled(g_task_get_cancellable(read->task), error))
+    return FALSE;
+  if (read->single) {
+    g_autoptr(GhStoreNip29BuzzMessage) row =
+      gh_store_nip29_get_buzz_message(store, read->scope.conversation_id, read->target, error);
+    if (error && *error)
+      return FALSE;
+    GhMessage *message = thread_row_message(store, &read->scope, row, error);
+    if (error && *error)
+      return FALSE;
+    read->rows = g_ptr_array_new_with_free_func(g_object_unref);
+    if (message)
+      g_ptr_array_add(read->rows, message);
+  } else {
+    read->rows = list_thread(store, &read->scope, read->target, &read->partial, error);
+  }
+  return read->rows != NULL;
+}
+
+static void
+thread_store_read_free(gpointer data)
+{
+  ThreadStoreRead *read = data;
+  g_object_unref(read->task);
+  g_free(read->account);
+  g_free(read->relay);
+  g_free(read->room_id);
+  g_free(read->pin);
+  g_free(read->target);
+  g_clear_pointer(&read->rows, g_ptr_array_unref);
+  g_free(read);
+}
+
+static void
+stored_thread_done(gpointer data, const GError *error)
+{
+  ThreadStoreRead *read = data;
+  GhNip29Room *room = g_task_get_source_object(read->task);
+  GhNip29Service *self = room->service;
+  if (g_task_return_error_if_cancelled(read->task))
+    return;
+  if (!self || !room->buzz_access || self->generation != read->generation ||
+      g_strcmp0(gh_conversation_store_get_account(self->conversations), read->account) != 0 ||
+      room_managed_epoch(room) != read->managed_epoch ||
+      g_strcmp0(workflow_pin_for_room(room->room_id, self), read->pin) != 0 ||
+      room->buzz_forum != read->scope.forum || room->buzz_stream != read->scope.stream) {
+    g_task_return_new_error(read->task, G_IO_ERROR, G_IO_ERROR_CANCELLED, "Thread access changed");
+    return;
+  }
+  if (error) {
+    g_task_return_error(read->task, g_error_copy(error));
+    return;
+  }
+  /* Only the current account may attach a worker result to the model.
+   * Use the loaded object when it is at least as authoritative as the row. */
+  GhConversation *conversation = gh_conversation_store_lookup(self->conversations, room->room_id);
+  for (guint i = 0; i < read->rows->len;) {
+    GhMessage *message = g_ptr_array_index(read->rows, i);
+    const gchar *id = gh_message_get_rumor_id(message);
+    GhMessageDisposition disposition;
+    if (!gh_conversation_store_classify(self->conversations, message, &disposition, NULL) ||
+        disposition != GH_MESSAGE_INCLUDE ||
+        (gh_message_get_expires_at(message) > 0 &&
+         gh_message_get_expires_at(message) <= now_unix(self))) {
+      g_ptr_array_remove_index(read->rows, i);
+      read->partial = TRUE;
+      continue;
+    }
+    GhMessage *listed = conversation ? gh_conversation_lookup_message(conversation, id) : NULL;
+    if (listed && (!gh_message_is_signed(message) || gh_message_is_signed(listed))) {
+      g_ptr_array_index(read->rows, i) = g_object_ref(listed);
+      g_object_unref(message);
+    } else if (listed) {
+      gh_message_set_status(message, gh_message_get_status(listed));
+    }
+    i++;
+  }
+  if (read->rows->len) {
+    GhMessage *message = g_ptr_array_index(read->rows, 0);
+    if (g_strcmp0(read->target, gh_message_get_rumor_id(message)) == 0 &&
+        gh_message_get_buzz_edit_unavailable(message))
+      room_recover_edit(room, read->target);
+  }
+  g_object_set_data(G_OBJECT(read->task), "gh-thread-partial", GINT_TO_POINTER(read->partial));
+  g_task_return_pointer(read->task, g_steal_pointer(&read->rows), (GDestroyNotify)g_ptr_array_unref);
+}
+
+void
+gh_nip29_room_read_stored_thread_async(GhNip29Room *room, const gchar *target, gboolean single,
+                                       GCancellable *cancel, GAsyncReadyCallback callback,
+                                       gpointer data)
+{
+  g_return_if_fail(GH_IS_NIP29_ROOM(room));
+  g_autoptr(GTask) task = g_task_new(room, cancel, callback, data);
+  g_task_set_source_tag(task, gh_nip29_room_read_stored_thread_async);
+  GhNip29Service *self = room->service;
+  if (!self || !self->store || !room->buzz_access || !target) {
+    g_task_return_new_error(task, G_IO_ERROR, G_IO_ERROR_PERMISSION_DENIED, "Thread access changed");
+    return;
+  }
+  ThreadStoreRead *read = g_new0(ThreadStoreRead, 1);
+  read->task = g_steal_pointer(&task);
+  read->generation = self->generation;
+  read->managed_epoch = room_managed_epoch(room);
+  read->scope = thread_store_scope(room);
+  read->scope.model = NULL;
+  read->scope.account = read->account = g_strdup(read->scope.account);
+  read->scope.relay = read->relay = g_strdup(read->scope.relay);
+  read->scope.room_id = read->room_id = g_strdup(read->scope.room_id);
+  read->scope.pin = read->pin = g_strdup(read->scope.pin);
+  read->target = g_strdup(target);
+  read->single = single;
+  if (gh_store_has_worker(self->store)) {
+    gh_store_submit_read(self->store, read_stored_thread, stored_thread_done, read,
+                          thread_store_read_free);
+  } else {
+    g_autoptr(GError) error = NULL;
+    read_stored_thread(self->store, read, &error);
+    stored_thread_done(read, error);
+    thread_store_read_free(read);
+  }
+}
+
+GPtrArray *
+gh_nip29_room_read_stored_thread_finish(GhNip29Room *room, GAsyncResult *result,
+                                        gboolean *partial, GError **error)
+{
+  g_return_val_if_fail(g_task_is_valid(result, room) &&
+    g_async_result_is_tagged(result, gh_nip29_room_read_stored_thread_async), NULL);
+  if (partial)
+    *partial = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(result), "gh-thread-partial"));
+  return g_task_propagate_pointer(G_TASK(result), error);
 }
 
 typedef struct {
@@ -5056,10 +5332,7 @@ gh_nip29_service_forget(GhNip29Service *self, GhNip29Room *room, GError **error)
                         "Leave the group before forgetting it");
     return FALSE;
   }
-  if (room->save_idle) {
-    g_source_remove(room->save_idle);
-    room->save_idle = 0;
-  }
+  room_save_cancel(room);
   gint64 id = room->conversation_id;
   if (id > 0 && (!gh_store_nip29_delete_group(self->store, id, error) ||
                  !gh_store_forget_conversation(self->store, id, error)))
@@ -5173,10 +5446,7 @@ gh_nip29_service_drop_managed_rooms(GhNip29Service *self, const gchar *url)
     GhNip29Room *room = g_ptr_array_index(self->rooms, i - 1);
     if (!g_str_equal(room_relay(room), url))
       continue;
-    if (room->save_idle) {
-      g_source_remove(room->save_idle);
-      room->save_idle = 0;
-    }
+    room_save_cancel(room);
     g_hash_table_remove(self->by_key, room->key);
     g_hash_table_remove(self->by_room_id, room->room_id);
     room->batch = NULL;
@@ -5608,6 +5878,7 @@ gh_nip29_room_finalize(GObject *object)
 {
   GhNip29Room *self = GH_NIP29_ROOM(object);
   g_assert(self->save_idle == 0);
+  g_clear_object(&self->save_cancel);
   gh_nip29_group_key_free(self->key);
   g_free(self->room_id);
   g_free(self->relay_pubkey);

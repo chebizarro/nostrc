@@ -13,6 +13,7 @@ void gh_buzz_read_state_stop(GhBuzzReadState *);
 gboolean gh_buzz_read_state_configure(GhBuzzReadState *, const GhNip11BuzzV1 *, gboolean key_changed);
 gboolean gh_buzz_read_state_supported(GhBuzzReadState *);
 void gh_buzz_read_state_start(GhBuzzReadState *, guint64 generation);
+gboolean gh_buzz_read_state_pending(GhBuzzReadState *);
 void gh_buzz_read_state_refresh(GhBuzzReadState *, const gchar *channel);
 void gh_buzz_read_state_forget(GhBuzzReadState *, const gchar *channel);
 void gh_buzz_read_state_live(GhBuzzReadState *, const gchar *channel, guint kind);

@@ -1656,6 +1656,32 @@ stored_group_cursor(GhStore *store)
   return result;
 }
 
+typedef struct {
+  gboolean done;
+  gint64 cursor;
+} RoomSaveBarrier;
+
+static gboolean
+read_saved_room_cursor(GhStore *store, gpointer data, GError **error)
+{
+  (void)error;
+  ((RoomSaveBarrier *)data)->cursor = stored_group_cursor(store);
+  return TRUE;
+}
+
+static void
+room_cursor_read_done(gpointer data, const GError *error)
+{
+  g_assert_no_error(error);
+  ((RoomSaveBarrier *)data)->done = TRUE;
+}
+
+static gboolean
+room_cursor_read_complete(gpointer data)
+{
+  return ((RoomSaveBarrier *)data)->done;
+}
+
 static void
 test_live_worker(gconstpointer data)
 {
@@ -1728,6 +1754,10 @@ test_live_worker(gconstpointer data)
   g_assert_null(gh_conversation_store_lookup_message(f.model, id));
   drain();
   gint64 settled = fail_write ? baseline : at;
+  RoomSaveBarrier barrier = { 0 };
+  gh_store_submit_read(f.store, read_saved_room_cursor, room_cursor_read_done, &barrier, NULL);
+  gh_test_spin_until(room_cursor_read_complete, &barrier);
+  g_assert_cmpint(barrier.cursor, ==, settled);
   g_assert_cmpint(stored_group_cursor(f.store), ==, settled);
   g_clear_object(&room);
   service_down(&f);

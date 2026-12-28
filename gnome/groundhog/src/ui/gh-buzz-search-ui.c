@@ -29,6 +29,7 @@ typedef struct {
 typedef struct {
   GWeakRef dialog;
   GCancellable *request;
+  gboolean checked_relay;
 } Pending;
 
 static SearchPane *pane_of(AdwDialog *dialog) { return g_object_get_data(G_OBJECT(dialog), SEARCH_DATA); }
@@ -228,13 +229,11 @@ unavailable(SearchPane *pane)
 }
 
 static gboolean
-open_thread_hit(AdwDialog *dialog)
+open_thread_hit(AdwDialog *dialog, GPtrArray *rows)
 {
   SearchPane *pane = pane_of(dialog);
   if (!gh_buzz_workspace_can_search(pane->workspace, pane->room))
     return FALSE;
-  gboolean partial = FALSE;
-  g_autoptr(GPtrArray) rows = gh_nip29_room_list_thread(pane->room, pane->thread_root, &partial, NULL);
   const gchar *id = gh_message_get_rumor_id(pane->hit);
   for (guint i = 0; rows && i < rows->len; i++) {
     if (g_str_equal(gh_message_get_rumor_id(g_ptr_array_index(rows, i)), id)) {
@@ -252,23 +251,49 @@ open_thread_hit(AdwDialog *dialog)
   return FALSE;
 }
 
+static void request_thread_rows(AdwDialog *dialog, gboolean checked_relay);
+
 static void
 thread_done(GObject *source, GAsyncResult *result, gpointer data)
 {
-  g_autoptr(GError) error = NULL;
-  gh_nip29_room_load_thread_finish(GH_NIP29_ROOM(source), result, &error);
+  gh_nip29_room_load_thread_finish(GH_NIP29_ROOM(source), result, NULL);
   g_autoptr(AdwDialog) dialog = pending_take_dialog(data);
-  if (dialog && !open_thread_hit(dialog))
-    unavailable(pane_of(dialog));
+  if (dialog)
+    request_thread_rows(dialog, TRUE);
+}
+
+static void
+thread_rows_done(GObject *source, GAsyncResult *result, gpointer data)
+{
+  Pending *pending = data;
+  gboolean checked_relay = pending->checked_relay;
+  g_autoptr(GPtrArray) rows =
+    gh_nip29_room_read_stored_thread_finish(GH_NIP29_ROOM(source), result, NULL, NULL);
+  g_autoptr(AdwDialog) dialog = pending_take_dialog(pending);
+  if (!dialog || open_thread_hit(dialog, rows))
+    return;
+  SearchPane *pane = pane_of(dialog);
+  if (checked_relay || !gh_buzz_workspace_can_search(pane->workspace, pane->room))
+    unavailable(pane);
+  else
+    gh_nip29_room_load_thread_async(pane->room, pane->thread_root, pane->request,
+                                   thread_done, pending_new(dialog));
+}
+
+static void
+request_thread_rows(AdwDialog *dialog, gboolean checked_relay)
+{
+  SearchPane *pane = pane_of(dialog);
+  Pending *read = pending_new(dialog);
+  read->checked_relay = checked_relay;
+  gh_nip29_room_read_stored_thread_async(pane->room, pane->thread_root, FALSE, pane->request,
+                                        thread_rows_done, read);
 }
 
 static void
 jump_thread(AdwDialog *dialog)
 {
-  SearchPane *pane = pane_of(dialog);
-  if (!open_thread_hit(dialog))
-    gh_nip29_room_load_thread_async(pane->room, pane->thread_root, pane->request,
-                                   thread_done, pending_new(dialog));
+  request_thread_rows(dialog, FALSE);
 }
 
 static void resolve_root(AdwDialog *dialog, GhMessage *message);
@@ -292,6 +317,25 @@ ancestor_done(GObject *source, GAsyncResult *result, gpointer data)
 }
 
 static void
+stored_ancestor_done(GObject *source, GAsyncResult *result, gpointer data)
+{
+  g_autoptr(GPtrArray) rows =
+    gh_nip29_room_read_stored_thread_finish(GH_NIP29_ROOM(source), result, NULL, NULL);
+  g_autoptr(AdwDialog) dialog = pending_take_dialog(data);
+  if (!dialog)
+    return;
+  SearchPane *pane = pane_of(dialog);
+  GhMessage *parent = rows && rows->len ? g_ptr_array_index(rows, 0) : NULL;
+  if (parent && gh_message_get_buzz_parent(parent))
+    resolve_root(dialog, parent);
+  else if (parent)
+    jump_thread(dialog);
+  else
+    gh_buzz_workspace_lookup_search_message_async(pane->workspace, pane->room, pane->thread_root,
+                                                 pane->request, ancestor_done, pending_new(dialog));
+}
+
+static void
 resolve_root(AdwDialog *dialog, GhMessage *message)
 {
   SearchPane *pane = pane_of(dialog);
@@ -309,14 +353,8 @@ resolve_root(AdwDialog *dialog, GhMessage *message)
   }
   /* Parent-only links can name another reply, not the root. Resolve that
    * exact event in the same room, without admitting it from this lookup. */
-  g_autoptr(GhMessage) parent = gh_nip29_room_get_thread_message(pane->room, root, NULL);
-  if (parent && gh_message_get_buzz_parent(parent))
-    resolve_root(dialog, parent);
-  else if (parent)
-    jump_thread(dialog);
-  else
-    gh_buzz_workspace_lookup_search_message_async(pane->workspace, pane->room, root, pane->request,
-                                                 ancestor_done, pending_new(dialog));
+  gh_nip29_room_read_stored_thread_async(pane->room, root, TRUE, pane->request,
+                                        stored_ancestor_done, pending_new(dialog));
 }
 
 static gboolean jump_page(gpointer data);

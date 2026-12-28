@@ -2436,6 +2436,12 @@ gh_buzz_workspace_read_live(GhBuzzWorkspace *self, const gchar *id, guint kind)
   gh_buzz_read_state_live(self->read_state, id, kind);
 }
 
+gboolean
+gh_buzz_workspace_read_sync_pending(GhBuzzWorkspace *self)
+{
+  return gh_buzz_read_state_pending(self->read_state);
+}
+
 void
 gh_buzz_workspace_refresh_read_state(GhBuzzWorkspace *self)
 {

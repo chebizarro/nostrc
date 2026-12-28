@@ -544,6 +544,12 @@ gh_buzz_read_state_start(GhBuzzReadState *s, guint64 generation)
   pump(s);
 }
 
+gboolean
+gh_buzz_read_state_pending(GhBuzzReadState *s)
+{
+  return current(s) && (s->busy || s->full || s->rerun || g_hash_table_size(s->dirty) != 0);
+}
+
 void
 gh_buzz_read_state_refresh(GhBuzzReadState *s, const gchar *channel)
 {
