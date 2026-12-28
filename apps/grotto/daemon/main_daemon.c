@@ -54,6 +54,7 @@ static void on_bus_acquired(GDBusConnection *connection, const gchar *name, gpoi
   obj_reg_id = signer_export(connection, ORG_NOSTR_SIGNER_OBJECT_PATH);
   if (!obj_reg_id) {
     g_critical("DBUS_EXPORT_FAILED: path=%s bus=%s", ORG_NOSTR_SIGNER_OBJECT_PATH, ORG_NOSTR_SIGNER_BUS);
+    g_exit_status = 1;
     if (loop) g_main_loop_quit(loop);
     return;
   }

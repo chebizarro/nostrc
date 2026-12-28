@@ -365,6 +365,11 @@ static const Trust TRUST_UI_ON_DEMAND = { TRUE, FALSE, FALSE, NULL };
 /* An ordinary client: no trust at all. */
 static const Trust TRUST_NONE = { FALSE, FALSE, FALSE, NULL };
 static const char *approval_ui_service_dir;
+/* nostrc-l1azx: argv prefix that starts the daemon in another PID namespace
+ * than the private bus (as in a Flatpak sandbox); NULL = run it directly.
+ * With a wrapper the daemon is expected to refuse, so nobody waits for it to
+ * own the name and its stderr is kept for the assertion. */
+static const char *const *daemon_wrapper;
 
 /* pre_daemon runs on the private bus before the daemon is spawned (phase 3
  * starts a keyring and seeds legacy items there). extra_acl is appended to
@@ -552,9 +557,18 @@ static void ctx_setup_full(Ctx *ctx, gboolean allow_mutations, gboolean write_re
 
   GError *err = NULL;
   /* NIP55L_TEST_DAEMON_LOG=1 keeps the daemon's stderr (debugging). */
-  ctx->daemon = g_subprocess_new(G_SUBPROCESS_FLAGS_STDOUT_SILENCE |
-                                 (g_getenv("NIP55L_TEST_DAEMON_LOG") ? 0 : G_SUBPROCESS_FLAGS_STDERR_SILENCE),
-                                 &err, NIP55L_DAEMON_PATH, NULL);
+  if (daemon_wrapper) {
+    g_autoptr(GPtrArray) argv = g_ptr_array_new();
+    for (const char *const *w = daemon_wrapper; *w; w++) g_ptr_array_add(argv, (gpointer)*w);
+    g_ptr_array_add(argv, (gpointer)NIP55L_DAEMON_PATH);
+    g_ptr_array_add(argv, NULL);
+    ctx->daemon = g_subprocess_newv((const gchar *const *)argv->pdata,
+                                    G_SUBPROCESS_FLAGS_STDOUT_SILENCE | G_SUBPROCESS_FLAGS_STDERR_PIPE, &err);
+  } else {
+    ctx->daemon = g_subprocess_new(G_SUBPROCESS_FLAGS_STDOUT_SILENCE |
+                                   (g_getenv("NIP55L_TEST_DAEMON_LOG") ? 0 : G_SUBPROCESS_FLAGS_STDERR_SILENCE),
+                                   &err, NIP55L_DAEMON_PATH, NULL);
+  }
   if (!ctx->daemon) {
     g_printerr("spawn daemon (%s): %s\n", NIP55L_DAEMON_PATH,
                err ? err->message : "?");
@@ -562,7 +576,7 @@ static void ctx_setup_full(Ctx *ctx, gboolean allow_mutations, gboolean write_re
   }
   g_clear_error(&err);
 
-  wait_for_name(ctx->bus, 20);
+  if (!daemon_wrapper) wait_for_name(ctx->bus, 20);
   if (trust && trust->own_ui_name) {
     GVariant *r = g_dbus_connection_call_sync(ctx->bus, "org.freedesktop.DBus", "/org/freedesktop/DBus",
         "org.freedesktop.DBus", "RequestName", g_variant_new("(su)", APPROVER_NAME, 4u),
@@ -2139,6 +2153,65 @@ static void test_bridge_origins(Ctx *ctx) {
  * ------------------------------------------------------------------------- */
 
 typedef struct { char *dir; char *path; } Nip5fSock;
+
+/* nostrc-l1azx: an argv prefix that runs a process in a new PID namespace
+ * (with /proc remounted to match), or NULL if none works here. */
+static const char *const *pid_namespace_wrapper(void) {
+#ifdef __linux__
+  static const char *const variants[][8] = {
+    { "unshare", "--pid", "--fork", "--mount-proc", NULL },
+    { "unshare", "--user", "--map-current-user", "--pid", "--fork", "--mount-proc", NULL },
+    { "unshare", "--user", "--map-root-user", "--pid", "--fork", "--mount-proc", NULL },
+  };
+  for (gsize i = 0; i < G_N_ELEMENTS(variants); i++) {
+    const gchar *argv[9] = { NULL };
+    gsize n = 0;
+    while (variants[i][n]) { argv[n] = variants[i][n]; n++; }
+    argv[n] = "true";
+    gint status = 0;
+    if (g_spawn_sync(NULL, (gchar **)argv, NULL,
+                     G_SPAWN_SEARCH_PATH | G_SPAWN_STDOUT_TO_DEV_NULL | G_SPAWN_STDERR_TO_DEV_NULL,
+                     NULL, NULL, NULL, NULL, &status, NULL) &&
+        g_spawn_check_wait_status(status, NULL))
+      return variants[i];
+  }
+#endif
+  return NULL;
+}
+
+typedef struct { gboolean done; gchar *err; } Reaped;
+static void on_daemon_reaped(GObject *src, GAsyncResult *res, gpointer data) {
+  Reaped *r = data;
+  (void)g_subprocess_communicate_utf8_finish(G_SUBPROCESS(src), res, NULL, &r->err, NULL);
+  r->done = TRUE;
+}
+static gboolean on_reap_timeout(gpointer data) { *(gboolean *)data = TRUE; return G_SOURCE_REMOVE; }
+
+/* The bus is in the parent PID namespace, so the PIDs it reports are not
+ * this daemon's: it must not serve (and so never owns org.nostr.Signer). */
+static void test_foreign_pid_namespace_refused(Ctx *ctx) {
+  Reaped r = { FALSE, NULL };
+  gboolean timed_out = FALSE;
+  g_subprocess_communicate_utf8_async(ctx->daemon, NULL, NULL, on_daemon_reaped, &r);
+  guint t = g_timeout_add_seconds(30, on_reap_timeout, &timed_out);
+  while (!r.done && !timed_out) g_main_context_iteration(NULL, TRUE);
+  if (!timed_out) g_source_remove(t);
+  if (!r.done) g_printerr("daemon in another PID namespace is still running after 30 s\n");
+  CHECK(r.done);
+  CHECK(g_subprocess_get_if_exited(ctx->daemon) && g_subprocess_get_exit_status(ctx->daemon) != 0);
+  if (!r.err || !strstr(r.err, "refusing to serve") || !strstr(r.err, "another PID namespace"))
+    g_printerr("unexpected daemon stderr:\n%s\n", r.err ? r.err : "(none)");
+  CHECK(r.err && strstr(r.err, "refusing to serve") && strstr(r.err, "another PID namespace"));
+  g_free(r.err);
+  GVariant *owned = g_dbus_connection_call_sync(ctx->bus, "org.freedesktop.DBus", "/org/freedesktop/DBus",
+      "org.freedesktop.DBus", "NameHasOwner", g_variant_new("(s)", BUS_NAME),
+      G_VARIANT_TYPE("(b)"), G_DBUS_CALL_FLAGS_NONE, 5000, NULL, NULL);
+  CHECK(owned != NULL);
+  gboolean has = TRUE;
+  g_variant_get(owned, "(b)", &has);
+  g_variant_unref(owned);
+  CHECK(!has);
+}
 
 static void nip5f_pre_daemon(Ctx *ctx, gpointer data) {
   (void)ctx;
@@ -3953,6 +4026,24 @@ int main(int argc, char **argv) {
     test_sibling_approver(&ctx, FALSE);
     ctx_teardown(&ctx);
     if (ran) g_print("PASS approval UI trusted as the daemon's sibling, other sibling refused\n");
+  }
+
+  /* nostrc-l1azx: a daemon that cannot resolve the bus's PIDs (Flatpak
+   * sandbox, another PID namespace) refuses to serve instead of resolving
+   * callers against unrelated local processes. */
+  {
+    const char *const *wrapper = pid_namespace_wrapper();
+    if (!wrapper) {
+      g_print("SKIP foreign-PID-namespace check: cannot start a process in a new PID namespace here\n");
+    } else {
+      Ctx ctx;
+      daemon_wrapper = wrapper;
+      ctx_setup_full(&ctx, FALSE, FALSE, NULL, &TRUST_NONE, NULL, NULL);
+      test_foreign_pid_namespace_refused(&ctx);
+      ctx_teardown(&ctx);
+      daemon_wrapper = NULL;
+      g_print("PASS daemon in another PID namespace refuses to serve (%s)\n", wrapper[1]);
+    }
   }
 
   /* NIP-5F socket (nostrc-q23h): gated exactly like D-Bus. */

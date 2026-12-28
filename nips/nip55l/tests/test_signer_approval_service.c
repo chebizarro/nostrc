@@ -10,6 +10,9 @@
 #include <signal.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#ifdef __linux__
+#include <sys/syscall.h>
+#endif
 
 static const gchar KEY[] = "0000000000000000000000000000000000000000000000000000000000000001";
 static const gchar PEER[] = "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798";
@@ -1387,6 +1390,51 @@ static void test_sibling_is_approver(void) {
   remove_tree(root);
 }
 #endif
+/* nostrc-l1azx: a pidfd must name the attested PID in this namespace. */
+static void test_fdinfo_pid_parse(void) {
+  g_assert_cmpint(signer_caller_parse_fdinfo_pid(
+      "pos:\t0\nflags:\t02000002\nmnt_id:\t15\nino:\t1057\nPid:\t1234\nNSpid:\t1234\n"), ==, 1234);
+  /* Nested namespaces: Pid is this namespace's, NSpid lists them all. */
+  g_assert_cmpint(signer_caller_parse_fdinfo_pid("NSpid:\t4321\t7\nPid:\t4321\n"), ==, 4321);
+  g_assert_cmpint(signer_caller_parse_fdinfo_pid("pos:\t0\nPid:\t0\nNSpid:\t0\n"), ==, 0);
+  g_assert_cmpint(signer_caller_parse_fdinfo_pid("pos:\t0\nPid:\t-1\n"), ==, -1);
+  g_assert_cmpint(signer_caller_parse_fdinfo_pid("pos:\t0\nNSpid:\t5\n"), ==, -1);
+  g_assert_cmpint(signer_caller_parse_fdinfo_pid("Pid:\t12x\n"), ==, -1);
+  g_assert_cmpint(signer_caller_parse_fdinfo_pid("Pid:\t\n"), ==, -1);
+  g_assert_cmpint(signer_caller_parse_fdinfo_pid(NULL), ==, -1);
+}
+
+static void test_pidfd_names_attested_pid(void) {
+#if defined(__linux__) && defined(SYS_pidfd_open)
+  int fd = (int)syscall(SYS_pidfd_open, getpid(), 0);
+  if (fd < 0) { g_test_skip("pidfd_open unavailable"); return; }
+  g_assert_cmpint(signer_caller_pidfd_pid(fd), ==, (gint64)getpid());
+  /* The NIP-5F path: identified with the matching PID... */
+  g_autoptr(SignerCaller) ok = signer_caller_for_peer("peer", TRUE, (guint32)getuid(), (guint32)getpid(), fd);
+  g_assert_cmpint(ok->kind, ==, SIGNER_CALLER_EXE);
+  g_assert_nonnull(ok->principal);
+  /* ...but not when the reported PID is another process's (a PID from a
+   * different namespace that happens to exist here). */
+  g_autoptr(SignerCaller) other = signer_caller_for_peer("peer", TRUE, (guint32)getuid(), (guint32)getppid(), fd);
+  g_assert_cmpint(other->kind, ==, SIGNER_CALLER_UNKNOWN);
+  g_assert_null(other->principal);
+  g_assert_null(other->exe);
+  close(fd);
+  /* An exited process: no PID at all. */
+  pid_t child = fork();
+  g_assert_cmpint(child, >=, 0);
+  if (child == 0) _exit(0);
+  int cfd = (int)syscall(SYS_pidfd_open, child, 0);
+  g_assert_cmpint(cfd, >=, 0);
+  int status = 0;
+  g_assert_cmpint(waitpid(child, &status, 0), ==, child);
+  g_assert_cmpint(signer_caller_pidfd_pid(cfd), ==, -1);
+  close(cfd);
+#else
+  g_test_skip("Linux pidfds only");
+#endif
+}
+
 int main(int argc, char **argv) {
 #ifdef NIP55L_TEST_TRUST_ENV
   if (argc > 2 && !strcmp(argv[1], "--sibling-probe")) return sibling_probe(argc, argv);
@@ -1420,6 +1468,8 @@ int main(int argc, char **argv) {
   g_test_add_func("/caller/approval-ui-sibling/unresolvable-refused", test_sibling_unresolvable_refused);
 #ifdef NIP55L_TEST_TRUST_ENV
   g_test_add_func("/caller/approval-ui-sibling/is-approver", test_sibling_is_approver);
+  g_test_add_func("/caller/pidfd/fdinfo-parse", test_fdinfo_pid_parse);
+  g_test_add_func("/caller/pidfd/names-attested-pid", test_pidfd_names_attested_pid);
 #endif
   g_test_add_func("/approval/scoped-remember-revoke", test_scoped_remember_and_revoke);
   g_test_add_func("/approval/remember-write-failure", test_remember_write_failure);
