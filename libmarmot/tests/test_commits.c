@@ -3892,8 +3892,19 @@ test_account_proof_enrollment(void)
     OK(marmot_set_account_proof(alice.m, alice.pk, signed_json));
     CHECK(marmot_has_account_proof(alice.m, alice.pk), "enrolled");
 
-    /* Now the signer-only KeyPackage carries it... */
-    OK(marmot_create_key_package_unsigned(alice.m, alice.pk, NULL, 0, &r));
+    /* A separate storage worker can produce a proven KeyPackage without
+     * signing a second enrollment, and cannot apply this identity twice. */
+    Marmot *worker = marmot_new(marmot_storage_memory_new());
+    MarmotIdentity *identity = marmot_identity_snapshot(alice.m);
+    CHECK(worker && identity && !marmot_has_account_proof(worker, alice.pk), "fresh worker");
+    OK(marmot_identity_apply(worker, identity));
+    CHECK(marmot_identity_apply(worker, identity) == MARMOT_ERR_INVALID_ARG,
+          "do not replace an initialized identity");
+    marmot_identity_free(identity);
+    CHECK(marmot_has_account_proof(worker, alice.pk) && !marmot_has_account_proof(worker, bob.pk),
+          "the transferred proof binds only Alice");
+    OK(marmot_create_key_package_unsigned(worker, alice.pk, NULL, 0, &r));
+    marmot_free(worker);
     NostrEvent *kpev = nostr_event_new();
     MlsKeyPackage kp;
     CHECK(kpev && nostr_event_deserialize_compact(kpev, r.event_json, NULL) &&

@@ -10228,26 +10228,36 @@ gh_mls_service_test_set_adopted_producer(GhMlsTestAdoptedProducer producer)
 }
 #endif
 
+typedef MarmotError (*KeyPackageProducer)(Marmot *, const guint8 account[32],
+                                          MarmotKeyPackageResult *);
+
+static KeyPackageProducer
+key_package_test_producer(void)
+{
+#if GH_MLS_ADOPTED_KEY_PACKAGES && defined(GH_MLS_TEST_HOOKS)
+  return test_adopted_producer;
+#else
+  return NULL;
+#endif
+}
+
 static MarmotError
-key_package_make(GhMlsService *self, GhMlsKeyPackageFormat format, const gchar *const *urls,
+key_package_make(Marmot *engine, const guint8 account[32], GhMlsKeyPackageFormat format,
+                 const gchar *const *urls, KeyPackageProducer producer,
                  MarmotKeyPackageResult *made)
 {
 #if GH_MLS_ADOPTED_KEY_PACKAGES
   if (format == GH_MLS_KEY_PACKAGE_FORMAT_ADOPTED) {
-    /* The adopted profile repeats no relays. */
-#ifdef GH_MLS_TEST_HOOKS
-    if (test_adopted_producer)
-      return test_adopted_producer(self->marmot, self->account_key, made);
-#endif
-    return marmot_create_key_package_for_profile(self->marmot, MARMOT_KEY_PACKAGE_PROFILE_ADOPTED,
-                                                 self->account_key, NULL, NULL, NULL, NULL, 0,
-                                                 made);
+    if (producer)
+      return producer(engine, account, made);
+    return marmot_create_key_package_for_profile(engine, MARMOT_KEY_PACKAGE_PROFILE_ADOPTED,
+                                                  account, NULL, NULL, NULL, NULL, 0, made);
   }
 #else
   (void)format;
+  (void)producer;
 #endif
-  return marmot_create_key_package_unsigned(self->marmot, self->account_key,
-                                            (const char **)urls,
+  return marmot_create_key_package_unsigned(engine, account, (const char **)urls,
                                             g_strv_length((gchar **)urls), made);
 }
 
@@ -10934,6 +10944,101 @@ key_package_can_retry(KeyPackageSlot *slot, const gchar *const *urls)
     present;
 }
 
+static void
+key_package_sign_made(GhMlsService *self, GhMlsKeyPackageFormat format,
+                       const gchar *const *urls, const MarmotKeyPackageResult *made)
+{
+  KeyPackageSlot *slot = &self->kp[format];
+  slot->busy = TRUE;
+  g_strfreev(slot->published_urls);
+  slot->published_urls = g_strdupv((gchar **)urls);
+  slot->all_acked = FALSE;
+  key_package_slot_set_state(slot, GH_MLS_KEY_PACKAGE_PUBLISHING);
+  KeyPackageJob *job = g_new0(KeyPackageJob, 1);
+  g_weak_ref_init(&job->service, self);
+  job->run = self->run;
+  job->format = format;
+  job->urls = g_strdupv((gchar **)urls);
+  memcpy(job->ref, made->key_package_ref, sizeof job->ref);
+  gh_account_controller_sign_with_cancellable_async(self->accounts, made->event_json,
+                                                    self->cancellable, key_package_signed,
+                                                    job);
+}
+
+typedef struct {
+  GWeakRef service;
+  guint64 run;
+  GCancellable *cancel;
+  GhMlsKeyPackageFormat format;
+  MarmotConfig config;
+  MarmotIdentity *identity;
+  KeyPackageProducer producer;
+  GStrv urls;
+  guint8 account[32];
+  MarmotKeyPackageResult made;
+} KeyPackageMake;
+
+static gboolean
+write_key_package(GhStore *store, gpointer data, GError **error)
+{
+  KeyPackageMake *job = data;
+  if (g_cancellable_set_error_if_cancelled(job->cancel, error))
+    return FALSE;
+  MarmotStorage *storage = NULL;
+  Marmot *engine = worker_marmot_new(store, &job->config, &storage, error);
+  if (!engine)
+    return FALSE;
+  MarmotError rc = marmot_identity_apply(engine, job->identity);
+  if (rc == MARMOT_OK)
+    rc = key_package_make(engine, job->account, job->format, (const gchar *const *)job->urls,
+                          job->producer, &job->made);
+  if (rc != MARMOT_OK) {
+    GError *cause = gh_store_marmot_take_error(storage);
+    if (cause)
+      g_propagate_prefixed_error(error, cause, "Making a KeyPackage: ");
+    else
+      g_set_error(error, GH_MLS_COMMIT_ERROR, rc, "Making a KeyPackage: %s", marmot_error_string(rc));
+  }
+  marmot_free(engine);
+  return rc == MARMOT_OK && !g_cancellable_set_error_if_cancelled(job->cancel, error);
+}
+
+static void
+key_package_made(gpointer data, const GError *error)
+{
+  KeyPackageMake *job = data;
+  g_autoptr(GhMlsService) self = g_weak_ref_get(&job->service);
+  if (!self || !running(self) || self->run != job->run)
+    return;
+  KeyPackageSlot *slot = &self->kp[job->format];
+  if (error) {
+    g_message("Groundhog could not make a KeyPackage: %s", error->message);
+    slot->busy = FALSE;
+    slot->rotate = TRUE;
+    slot->keep_old_keys = FALSE;
+    if (job->format == GH_MLS_KEY_PACKAGE_FORMAT_LEGACY &&
+        key_package_produced(self, GH_MLS_KEY_PACKAGE_FORMAT_ADOPTED))
+      key_package_repair_set(self, TRUE);
+    key_package_slot_set_state(slot, GH_MLS_KEY_PACKAGE_FAILED);
+    schedule_retry(self);
+    return;
+  }
+  /* A signer call cannot precede the worker's durable commit. */
+  key_package_sign_made(self, job->format, (const gchar *const *)job->urls, &job->made);
+}
+
+static void
+key_package_make_free(gpointer data)
+{
+  KeyPackageMake *job = data;
+  g_weak_ref_clear(&job->service);
+  g_clear_object(&job->cancel);
+  g_strfreev(job->urls);
+  marmot_identity_free(job->identity);
+  marmot_key_package_result_free(&job->made);
+  g_free(job);
+}
+
 /* Makes the format's KeyPackage (its private init key stored, encrypted,
  * before anything is signed) and has it signed and published. */
 static void
@@ -10947,6 +11052,31 @@ key_package_publish(GhMlsService *self, GhMlsKeyPackageFormat format, const gcha
     return;
   }
   g_clear_pointer(&slot->pending_json, g_free);
+  if (gh_store_has_worker(self->store)) {
+    MarmotIdentity *identity = marmot_identity_snapshot(self->marmot);
+    if (!identity) {
+      slot->rotate = TRUE;
+      key_package_slot_set_state(slot, GH_MLS_KEY_PACKAGE_FAILED);
+      schedule_retry(self);
+      return;
+    }
+    KeyPackageMake *job = g_new0(KeyPackageMake, 1);
+    g_weak_ref_init(&job->service, self);
+    job->run = self->run;
+    job->cancel = self->cancellable ? g_object_ref(self->cancellable) : NULL;
+    job->format = format;
+    job->config = marmot_config_default();
+    job->identity = identity;
+    job->producer = key_package_test_producer();
+    job->urls = g_strdupv((GStrv)urls);
+    memcpy(job->account, self->account_key, sizeof job->account);
+    slot->busy = TRUE;
+    slot->rotate = FALSE;
+    gh_store_submit_metadata(self->store, write_key_package, key_package_made, job,
+                             key_package_make_free);
+    key_package_slot_set_state(slot, GH_MLS_KEY_PACKAGE_PUBLISHING);
+    return;
+  }
   MarmotKeyPackageResult made;
   memset(&made, 0, sizeof made);
   g_autoptr(GError) error = NULL;
@@ -10960,7 +11090,8 @@ key_package_publish(GhMlsService *self, GhMlsKeyPackageFormat format, const gcha
     schedule_retry(self);
     return;
   }
-  MarmotError err = key_package_make(self, format, urls, &made);
+  MarmotError err = key_package_make(self->marmot, self->account_key, format, urls,
+                                      key_package_test_producer(), &made);
   if (err != MARMOT_OK || !gh_store_commit(self->store, &error)) {
     if (err != MARMOT_OK) {
       marmot_fail(self, err, "Making a KeyPackage", &error);
@@ -10973,24 +11104,8 @@ key_package_publish(GhMlsService *self, GhMlsKeyPackageFormat format, const gcha
     schedule_retry(self);
     return;
   }
-  slot->busy = TRUE;
-  g_strfreev(slot->published_urls);
-  slot->published_urls = g_strdupv((gchar **)urls);
-  slot->all_acked = FALSE;
-  /* This KeyPackage serves any rotation asked for so far; until a relay
-   * accepts it the publication time stays unrecorded (0 after a rotation),
-   * so a failure or a restart publishes again. */
   slot->rotate = FALSE;
-  key_package_slot_set_state(slot, GH_MLS_KEY_PACKAGE_PUBLISHING);
-  KeyPackageJob *job = g_new0(KeyPackageJob, 1);
-  g_weak_ref_init(&job->service, self);
-  job->run = self->run;
-  job->format = format;
-  job->urls = g_strdupv((gchar **)urls);
-  memcpy(job->ref, made.key_package_ref, sizeof job->ref);
-  gh_account_controller_sign_with_cancellable_async(self->accounts, made.event_json,
-                                                    self->cancellable, key_package_signed,
-                                                    job);
+  key_package_sign_made(self, format, urls, &made);
   marmot_key_package_result_free(&made);
 }
 

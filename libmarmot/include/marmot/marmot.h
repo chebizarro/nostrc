@@ -103,6 +103,21 @@ MARMOT_API Marmot *marmot_new(MarmotStorage *storage);
  */
 MARMOT_API Marmot *marmot_new_with_config(MarmotStorage *storage, const MarmotConfig *config);
 
+typedef struct MarmotIdentity MarmotIdentity;
+
+/* Copy only the instance's in-memory identity and account proof. Call on the
+ * source's owning thread. The opaque snapshot may be handed to another
+ * thread; it has no storage, transaction, or group state. NULL on failure. */
+MARMOT_API MarmotIdentity *marmot_identity_snapshot(const Marmot *source);
+
+/* Apply the snapshot to a fresh engine before its identity is initialized.
+ * The snapshot is not consumed and the receiving engine keeps its own
+ * storage/configuration. A proof remains bound to its original account. */
+MARMOT_API MarmotError marmot_identity_apply(Marmot *destination, const MarmotIdentity *identity);
+
+/* Wipe the snapshot's key material and release it. NULL is accepted. */
+MARMOT_API void marmot_identity_free(MarmotIdentity *identity);
+
 /**
  * marmot_free:
  * @m: (transfer full) (nullable): Marmot instance to destroy

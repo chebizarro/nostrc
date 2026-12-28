@@ -317,6 +317,57 @@ marmot_new_with_config(MarmotStorage *storage, const MarmotConfig *config)
     return m;
 }
 
+struct MarmotIdentity {
+    uint8_t ed25519_sk[64], ed25519_pk[32], hpke_sk[32], hpke_pk[32];
+    uint8_t proof_owner[32], proof[104];
+    bool ready, proof_ready;
+};
+
+MarmotIdentity *
+marmot_identity_snapshot(const Marmot *source)
+{
+    if (!source) return NULL;
+    MarmotIdentity *identity = calloc(1, sizeof(*identity));
+    if (!identity) return NULL;
+    identity->ready = source->identity_ready;
+    identity->proof_ready = source->account_proof_ready;
+    if (identity->ready) {
+        memcpy(identity->ed25519_sk, source->ed25519_sk, sizeof identity->ed25519_sk);
+        memcpy(identity->ed25519_pk, source->ed25519_pk, sizeof identity->ed25519_pk);
+        memcpy(identity->hpke_sk, source->hpke_sk, sizeof identity->hpke_sk);
+        memcpy(identity->hpke_pk, source->hpke_pk, sizeof identity->hpke_pk);
+    }
+    if (identity->proof_ready) {
+        memcpy(identity->proof_owner, source->account_proof_owner, sizeof identity->proof_owner);
+        memcpy(identity->proof, source->account_proof, sizeof identity->proof);
+    }
+    return identity;
+}
+
+MarmotError
+marmot_identity_apply(Marmot *destination, const MarmotIdentity *identity)
+{
+    if (!destination || !identity || destination->identity_ready || destination->txn_depth)
+        return MARMOT_ERR_INVALID_ARG;
+    memcpy(destination->ed25519_sk, identity->ed25519_sk, sizeof identity->ed25519_sk);
+    memcpy(destination->ed25519_pk, identity->ed25519_pk, sizeof identity->ed25519_pk);
+    memcpy(destination->hpke_sk, identity->hpke_sk, sizeof identity->hpke_sk);
+    memcpy(destination->hpke_pk, identity->hpke_pk, sizeof identity->hpke_pk);
+    memcpy(destination->account_proof_owner, identity->proof_owner, sizeof identity->proof_owner);
+    memcpy(destination->account_proof, identity->proof, sizeof identity->proof);
+    destination->identity_ready = identity->ready;
+    destination->account_proof_ready = identity->proof_ready;
+    return MARMOT_OK;
+}
+
+void
+marmot_identity_free(MarmotIdentity *identity)
+{
+    if (!identity) return;
+    sodium_memzero(identity, sizeof(*identity));
+    free(identity);
+}
+
 void
 marmot_free(Marmot *m)
 {

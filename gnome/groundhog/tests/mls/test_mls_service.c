@@ -904,8 +904,9 @@ deny_owner_welcome_group_reads(void *data, int action, const char *table, const 
   (void)column;
   (void)db;
   (void)trigger;
-  if (action == SQLITE_READ &&
-      (g_strcmp0(table, "mls_groups") == 0 || g_strcmp0(table, "mls_group_info") == 0)) {
+  if ((action == SQLITE_READ &&
+       (g_strcmp0(table, "mls_groups") == 0 || g_strcmp0(table, "mls_group_info") == 0)) ||
+      (action == SQLITE_INSERT && g_strcmp0(table, "mls_key_packages") == 0)) {
     ++*(guint *)data;
     return SQLITE_DENY;
   }
