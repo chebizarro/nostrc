@@ -413,6 +413,12 @@ test_receive_worker(gconstpointer data)
   GhMlsGroup *gb = join(bob, ALICE);
   wait_live(gb);
 
+  if (backfill) {
+    /* Reconnect overlaps the durable cursor and replays this same envelope.
+     * The guard stays armed for both the duplicate and the new chat. */
+    send_text(alice, ga, "worker MLS already received");
+    wait_message(bob, room, "worker MLS already received");
+  }
   enable_mls_receive_probe(bob);
   /* No SQL connection other than the worker can insert this message. */
   g_assert_true(gh_store_exec(bob->store, "CREATE TRIGGER worker_receive BEFORE INSERT ON messages "
@@ -452,8 +458,9 @@ test_receive_worker(gconstpointer data)
   send_text(alice, ga, "worker MLS next");
   wait_message(bob, room, "worker MLS next");
   GhConversation *conversation = gh_conversation_store_lookup(bob->model, room);
+  guint expected = backfill ? 3 : 2;
   g_autoptr(GhMessage) first = g_list_model_get_item(G_LIST_MODEL(conversation), 0);
-  g_autoptr(GhMessage) second = g_list_model_get_item(G_LIST_MODEL(conversation), 1);
+  g_autoptr(GhMessage) second = g_list_model_get_item(G_LIST_MODEL(conversation), expected - 1);
   g_assert_nonnull(first);
   g_assert_nonnull(second);
   sqlite3 *db = gh_store_get_db(bob->store);
@@ -461,13 +468,13 @@ test_receive_worker(gconstpointer data)
   guard = gh_store_gtk_guard(bob->store);
   gh_conversation_window_clear(conversation);
   page_history(bob, conversation, GH_STORE_MLS_PAGE_LATEST);
-  g_assert_cmpuint(g_list_model_get_n_items(G_LIST_MODEL(conversation)), ==, 2);
+  g_assert_cmpuint(g_list_model_get_n_items(G_LIST_MODEL(conversation)), ==, expected);
   gh_conversation_window_clear(conversation);
   g_autoptr(GPtrArray) one = g_ptr_array_new();
   g_ptr_array_add(one, first);
   gh_conversation_window_add_newer(conversation, one, TRUE);
   page_history(bob, conversation, GH_STORE_MLS_PAGE_NEWER);
-  g_assert_cmpuint(g_list_model_get_n_items(G_LIST_MODEL(conversation)), ==, 2);
+  g_assert_cmpuint(g_list_model_get_n_items(G_LIST_MODEL(conversation)), ==, expected);
   gh_conversation_window_clear(conversation);
   one->pdata[0] = second;
   GhConversationState tail = {
@@ -476,7 +483,7 @@ test_receive_worker(gconstpointer data)
   };
   gh_conversation_restore(conversation, one, &tail);
   page_history(bob, conversation, GH_STORE_MLS_PAGE_OLDER);
-  g_assert_cmpuint(g_list_model_get_n_items(G_LIST_MODEL(conversation)), ==, 2);
+  g_assert_cmpuint(g_list_model_get_n_items(G_LIST_MODEL(conversation)), ==, expected);
   gh_store_gtk_guard_clear(&guard);
   g_assert_cmpint(sqlite3_set_authorizer(db, NULL, NULL), ==, SQLITE_OK);
 
