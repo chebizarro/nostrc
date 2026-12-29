@@ -2,6 +2,10 @@
 
 ## 0.10.0 (Unreleased)
 
+- A `replay_full` refusal now logs which budget refused: the lane, its marker
+  count (and how many are unexpired), the sender's count, both limits, and the
+  TTL and skew in force (`[signet] replay full: lane=...`). Behaviour is
+  unchanged.
 - `[replay] max_entries_per_client` (default 4096) replaces the fixed limit of
   512 request ids per bound client per retention window. With the default
   `ttl_seconds = 600` the fixed limit allowed a client under one signer call a
