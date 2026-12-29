@@ -2,6 +2,13 @@
 
 ## 0.10.0 (Unreleased)
 
+- Fixed: every NIP-46 sender, paired or not, was charged to the replay budget
+  meant for senders with no binding (64 request ids per sender per retention
+  window), because the lookup that classifies a sender was called without
+  somewhere to put its answer and reported an error. A paired client above
+  about one request every four seconds was refused with `replay_full`, and
+  `[replay] max_entries_per_client` had no effect. Paired clients are now
+  charged to the bound budget.
 - A `replay_full` refusal now logs which budget refused: the lane, its marker
   count (and how many are unexpired), the sender's count, both limits, and the
   TTL and skew in force (`[signet] replay full: lane=...`). Behaviour is

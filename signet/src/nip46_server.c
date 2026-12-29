@@ -695,9 +695,14 @@ bool signet_nip46_server_handle_event(SignetNip46Server *s,
   /* Classify by active binding (a cheap store/cache read, no crypto);
    * senders without one charge the separate unpaired budget, never the
    * bound-client cache. Lookup errors charge the smaller unpaired budget. */
+  /* The store lookup reports an error when it has nowhere to put the agent
+   * id, so it must be given one: passing NULL here charged every sender,
+   * bound or not, to the unpaired budget and its 64-per-sender cap. */
+  char *bound_agent_id = NULL;
   int bound = s->keys
-    ? signet_nip46_lookup_binding(s->keys, client_pubkey_hex, now, NULL, NULL, NULL)
+    ? signet_nip46_lookup_binding(s->keys, client_pubkey_hex, now, &bound_agent_id, NULL, NULL)
     : 1;
+  g_free(bound_agent_id);
   SignetReplayCache *budget = (bound == 0)
     ? s->replay
     : (s->replay_unpaired ? s->replay_unpaired : s->replay);
