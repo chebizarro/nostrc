@@ -179,7 +179,19 @@ def exercise(daemon, root, peer, env):
         send(nip46('ping-3', 'ping'))
         answer = receive('operator', 24133)
         assert answer.get('id') == 'ping-3' and answer.get('result') == 'pong'
+        # A paired client is charged to the bound budget (max_entries=3 here:
+        # ping-1, ping-2, ping-3), not to the larger budget for senders with
+        # no binding. The fourth request inside the window is refused.
+        # A refused request gets no reply, so a management call (its own
+        # lane) is the barrier that shows the daemon has handled it.
+        over = nip46('ping-4', 'ping')
+        send(over)
+        send(intent('barrier-2', 'agent/list', op='direct'))
+        answer = receive('operator', 1059)
+        assert answer.get('id') == 'barrier-2' and 'result' in answer, answer.get('id')
         audit = log.read_text(errors='replace').splitlines()
+        assert any(over['id'] in line and 'replay_full' in line for line in audit), (
+            'a bound client was not charged to the bound replay budget')
         assert any(junk['id'] in line and 'decrypt_failed' in line for line in audit)
         assert any(stale['id'] in line and 'replay_too_old' in line for line in audit)
     print('durable replay: real daemon crash/restart; NIP-46 and all management lanes passed')
