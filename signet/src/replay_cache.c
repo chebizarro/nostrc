@@ -260,6 +260,33 @@ static bool replay_prune_db(SignetReplayCache *c, sqlite3 *db, int64_t now) {
   return true;
 }
 
+/* A refusal for capacity names the capacity: which lane, how full it and the
+ * sender's share are, and against which limits. Without this an operator
+ * sees only "replay_full" and cannot tell a busy sender from a wrong lane.
+ * The sender is a public key. Read-only; failures here change nothing. */
+static void replay_log_full(SignetReplayCache *c, sqlite3 *db,
+                            const char *sender, int64_t now) {
+  sqlite3_stmt *st = NULL;
+  long long lane_count = -1, sender_count = -1, unexpired = -1;
+  if (sqlite3_prepare_v2(db,
+        "SELECT COUNT(*), COALESCE(SUM(sender=?2),0), COALESCE(SUM(expires_at>=?3),0) "
+        "FROM replay_markers WHERE lane=?1;", -1, &st, NULL) == SQLITE_OK &&
+      sqlite3_bind_int(st, 1, c->lane) == SQLITE_OK &&
+      sqlite3_bind_text(st, 2, sender ? sender : "", -1, SQLITE_STATIC) == SQLITE_OK &&
+      sqlite3_bind_int64(st, 3, now) == SQLITE_OK &&
+      sqlite3_step(st) == SQLITE_ROW) {
+    lane_count = sqlite3_column_int64(st, 0);
+    sender_count = sqlite3_column_int64(st, 1);
+    unexpired = sqlite3_column_int64(st, 2);
+  }
+  sqlite3_finalize(st);
+  g_warning("[signet] replay full: lane=%d sender=%s lane_markers=%lld (unexpired %lld) "
+            "lane_limit=%zu sender_markers=%lld sender_limit=%zu ttl=%us skew=%us",
+            (int)c->lane, sender && *sender ? sender : "-", lane_count, unexpired,
+            c->max_entries, sender_count, c->max_entries_per_scope,
+            (unsigned)c->ttl_seconds, (unsigned)c->skew_seconds);
+}
+
 /* Prepared and stepped under the writer transaction; other connections
  * cannot race either quota or the duplicate check with the insertion. */
 static SignetReplayResult replay_mark_db(SignetReplayCache *c, sqlite3 *db,
@@ -289,6 +316,7 @@ static SignetReplayResult replay_mark_db(SignetReplayCache *c, sqlite3 *db,
       ? (sqlite3_changes(db) == 1 ? SIGNET_REPLAY_OK : SIGNET_REPLAY_FULL)
       : replay_store_error(db);
   sqlite3_finalize(st);
+  if (result == SIGNET_REPLAY_FULL) replay_log_full(c, db, sender, now);
   return result;
 }
 
