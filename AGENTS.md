@@ -183,6 +183,12 @@ do not modify their signed events or add new occurrences.
 
 ## Landing and cleanup
 
+`master` advances on the fleet forge, `git.sharegap.net/cascadia/nostrc`, and only
+through its merge bot: publish a NIP-34 pull request for your branch and the bot
+merges it. A direct push to `master` there is refused. GitHub is a clone that
+follows the forge; do not push `master` to GitHub. A merge starts no CI and no
+release; releases stay tag-driven as described above.
+
 For a local-only delegated task, commit your scoped changes, update the bead and
 hand the commit to the coordinator. Otherwise, when landing/pushing is assigned:
 
