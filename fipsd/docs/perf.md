@@ -1,5 +1,261 @@
 # FIPS performance baseline
 
+## Embedded TCP: small records sharing a stream with bulk (nostrc-1old4)
+
+### Method
+
+Both ends use the embedded ustack and its real app socketpair and shim. The
+existing two-node harness carries the packets over mesh loopback. An in-process
+IPv6 packet FIFO at each ustack-to-shim pipe serializes bytes at the configured
+rate and adds half the configured RTT after serialization. Pure ACKs also
+serialize, but only forward data packets (including retransmissions) are eligible
+for independent seeded loss. This tests both embedded endpoints without a TUN
+or kernel TCP peer; it does not model FIPS framing/physical link overhead,
+competing flows, TLS buffering, or a native network. The sender does not adjust
+its offered rate to the path. The path's bandwidth is at the IPv6 packet level;
+2 Mbit/s of application bulk plus audio exceeds a 2 Mbit/s packet link.
+
+The sender interleaves 200-byte monotonic-timestamped records every 20 ms with
+1,200-byte tagged bulk records. Audio is due first at the next record boundary;
+a partially written bulk record cannot be overtaken. The same readiness-based
+writer sends the two record types, and missed audio deadlines retain their
+original timestamps. Pacing allows at most one record of catch-up; `sat` has
+no pacing. The receiver validates framing, payload and all 250 small-record
+timestamps. We measure the last 200 small records (their scheduled times are
+in seconds 1–5); late deliveries count, including those during drain. Goodput
+counts received bulk bytes during seconds 1–5, not drain. This is a finite
+burst/oversupply experiment, not a steady-state capacity guarantee. The local app socket
+uses the Metadesk AF_UNIX fallback cap (request 128 KiB only if it would reduce
+the current `SO_SNDBUF`); Linux accounts for overhead and reports double the
+requested amount. It was not necessary to enlarge or shrink this VM's default.
+
+On one clock, correlate each small record's **last byte** with three cumulative
+stream-offset traces: pump read completed, `tcp_write` copied it, and its first
+TCP output into the emulated path. Thus `Pre` is scheduled time through app
+writer/OS bridge, `Bridge` is pump read through lwIP copy, `lwIP` is copy through
+first output, and `Post` is first output through the receiver's app read. A
+lost first transmission does not move that boundary to its retransmission.
+`Internal` is the per-record sum of Bridge and lwIP, **excluding** the local OS
+socket and all path serialization/propagation/recovery after first output. In
+particular, first TCP output means admission to the emulated link FIFO, not
+physical transmission. Receive-side time is part of `Post`, not `Internal`.
+The wait for space freed by ACKs of earlier bytes can still accrue inside fipsd.
+Do not add p95s across stages; they need not describe the same record.
+
+About every 5 ms the owner samples sender `FIONREAD` (partial: stack socket's
+readable payload, not kernel accounting), `up_pending` plus the uncopied parts
+of the owner pending list, never-transmitted payload in lwIP `unsent`, and the
+first-sent through cumulatively unacknowledged payload span. The message count
+covers positive-length pump reads not yet fully copied to lwIP, including the
+in-transit and pending-list stages. Outstanding credits are 8 minus the credit
+channel depth: even an idle pump may be holding one while waiting to read. A retransmission
+moved back to `unsent` is not new payload. Unacked includes bytes in the emulated
+link, possibly already received out of order; it is not additional not-sent
+backlog. Receiver samples are bytes delivered by lwIP but not yet credited back
+by the bridge, and out-of-order TCP payload. This excludes the receiver's OS
+socket. These are time samples, not a per-record series of bytes ahead. The
+pump/socket counters are not one atomic snapshot; a peek copied just before a
+read can briefly appear in both. Internal **occupancy** sums only bridge
+messages and never-sent lwIP payload in each sample before taking quantiles.
+
+As in `fipsd_ustack_perf` (nostrc-tbx2a), the executables link object-library
+replacements for `stack.c` and `stream.c`. These replacements are separate from
+the throughput target's CPU/RSS and allocation instrumentation. A checked
+build-time transform adds seams to copies, not shipped sources. The `_off`
+target retains production Nagle-off; only `_on` enables it. Stock 78,080 B
+TCP_WND/TCP_SND_BUF and 256-entry TCP_SND_QUEUELEN are unchanged.
+
+### Reproduction
+
+Shipped sources at forge master `e321ec2960f5fbfa2218987ac08c23148e1eb6ce`,
+plus this task's benchmark code. Measured on `bizarro@192.168.64.3` (shared QEMU VM, Ubuntu
+24.04.5 LTS, aarch64, 10 vCPUs, 7.0.0-44-generic, GCC 13.3.0), Release,
+two harness workers. No native-device or hosted results. The VM already had a
+copy at `5a0093ce6`; from the task checkout, overlay the changed files:
+
+```sh
+git diff --name-only -z 5a0093ce6 | timeout 60s rsync -aR --from0 --files-from=- \
+  --rsync-path='timeout 50s rsync' -e 'ssh -o BatchMode=yes -o ConnectTimeout=5' \
+  ./ bizarro@192.168.64.3:1old4-5a0093ce/
+```
+
+Run the following on the VM (e.g. via `timeout 2700s ssh -o BatchMode=yes
+-o ConnectTimeout=5 bizarro@192.168.64.3 'timeout -k 5s 2650s bash -se'` with
+the block on stdin):
+
+```sh
+cd ~/1old4-5a0093ce
+flock -w 180 /tmp/w26-build.lock timeout -k 5s 360s bash -ec '
+cmake -S . -B build -G Ninja \
+  -DCMAKE_BUILD_TYPE=Release -DFIPSD_GIT_REV=e321ec2960f5fbfa2218987ac08c23148e1eb6ce \
+  -DBUILD_TESTING=ON -DBUILD_FIPS=ON -DBUILD_APPS=OFF -DBUILD_RELAYD=OFF \
+  -DBUILD_LIBHANAMI=OFF -DBUILD_LIBMARMOT=OFF -DBUILD_MARMOT_GOBJECT=OFF \
+  -DBUILD_NOSTR_GOBJECT=OFF -DBUILD_NOSTR_GTK=OFF -DSIGNET_ENABLE=OFF \
+  -DWITH_NOSTRDB=OFF -DLIBNOSTR_WITH_NOSTRDB=OFF
+cmake --build build -j4 \
+  --target fipsd_ustack_queue_on fipsd_ustack_queue_off fipsd_ustack_perf fipsd_tests
+'
+ulimit -c 0
+flock -w 180 /tmp/w26-perf.lock timeout -k 5s 1600s bash -ec '
+  uname -a; grep PRETTY_NAME /etc/os-release; nproc; gcc -dumpfullversion
+  date -u; uptime
+  python3 fipsd/tests/perf_ustack_queue_matrix.py build > queue-runs.log 2> queue-round-load.log
+  uptime; date -u
+'
+timeout 10s python3 fipsd/tests/perf_ustack_queue_matrix.py --summarize queue-runs.log
+timeout -k 5s 600s ctest --test-dir build -R '^FipsdUstack' --output-on-failure
+```
+
+Five rounds; each shuffles the 20 path/workload conditions and alternates
+Nagle order within adjacent pairs. Each run is an independent process. The
+same seed is used for both variants in a pair, but packetization determines
+which stream bytes are lost. A condition's quantiles are medians of the five
+per-run nearest-rank quantiles, except `max`/`peak`, which are worst observed.
+Rates are decimal Mbit/s, times ms, occupancy KiB (1 KiB = 1024 B), and a path
+label is `Mbit/s / RTT ms / % forward data loss`. Bulk `0` is small-only.
+
+### Results
+
+The 200 new runs took 18m48s (2026-12-31 21:56:28–22:15:16 UTC). Start/end
+load averages (1/5/15 min): `1.48/0.60/0.24` and `0.10/0.17/0.17`. Round-start
+loads were `1.48/0.60/0.24`, `0.06/0.30/0.19`, `0.25/0.26/0.19`,
+`0.14/0.22/0.18`, and `0.16/0.20/0.18`. The cancelled pre-rebase run is excluded.
+Both queue executables and the original throughput target built; stock
+`ctest -R '^FipsdUstack'` passed **31/31** in 56.35 s, including
+`FipsdUstackNoDelayTest`. Each run recorded 200 measured small messages and
+655–742 occupancy samples. The partial `FIONREAD` counter was available for
+every sample; the VM reported `SO_SNDBUF=212992` throughout.
+
+**Latency** (p50/p95/p99/max unless labeled p95; goodput in Mbit/s):
+
+| Path | Bulk | Nagle | Goodput | One-way | Internal | Pre p95 | Bridge p95 | lwIP p95 | Post p95 |
+|---|---|---|---|---|---|---|---|---|---|
+| 2/20/0 | 0 | on | 0.00 | 69.8/120.3/139.7/144.9 | 51.5/101.8/120.8/126.5 | 4.5 | 0.0 | 101.8 | 17.3 |
+| 2/20/0 | 0 | off | 0.00 | 14.6/17.4/19.7/57.6 | 0.0/0.0/0.1/0.6 | 4.6 | 0.0 | 0.0 | 13.5 |
+| 2/20/0 | 2 | on | 1.83 | 321.3/493.2/507.4/518.8 | 13.2/169.5/186.8/203.2 | 18.6 | 162.5 | 10.5 | 312.1 |
+| 2/20/0 | 2 | off | 1.80 | 418.1/588.5/602.2/613.4 | 104.5/251.2/278.5/301.3 | 36.8 | 250.4 | 11.0 | 320.2 |
+| 2/20/0 | 8 | on | 1.82 | 938.4/963.2/970.1/980.1 | 532.3/545.0/554.2/563.0 | 129.7 | 539.3 | 11.2 | 312.5 |
+| 2/20/0 | 8 | off | 1.82 | 938.2/963.5/970.4/975.3 | 530.8/545.2/558.0/560.1 | 129.7 | 539.2 | 11.1 | 312.6 |
+| 2/20/0 | 20 | on | 1.82 | 944.4/975.1/978.8/984.3 | 537.2/543.6/549.5/563.4 | 133.1 | 539.1 | 11.2 | 312.4 |
+| 2/20/0 | 20 | off | 1.82 | 944.0/974.9/979.5/1056.1 | 536.5/543.7/554.8/610.0 | 133.3 | 539.1 | 11.2 | 312.3 |
+| 2/20/0 | sat | on | 1.82 | 947.7/980.9/986.2/989.9 | 538.2/540.6/548.1/550.8 | 135.0 | 539.0 | 11.2 | 312.3 |
+| 2/20/0 | sat | off | 1.82 | 946.6/980.0/985.4/988.6 | 538.3/545.1/546.7/551.0 | 134.0 | 539.0 | 11.0 | 312.5 |
+| 10/20/0 | 0 | on | 0.00 | 66.4/116.7/136.4/149.3 | 50.4/102.7/121.8/130.7 | 4.7 | 0.0 | 102.7 | 13.0 |
+| 10/20/0 | 0 | off | 0.00 | 14.7/16.2/17.2/34.4 | 0.0/0.0/0.1/1.4 | 4.6 | 0.0 | 0.0 | 12.5 |
+| 10/20/0 | 2 | on | 2.00 | 13.5/16.5/16.9/20.1 | 1.6/4.3/5.0/7.0 | 1.1 | 0.0 | 4.3 | 12.5 |
+| 10/20/0 | 2 | off | 1.99 | 11.4/12.9/17.2/37.6 | 0.0/0.0/0.0/0.8 | 1.0 | 0.0 | 0.0 | 12.1 |
+| 10/20/0 | 8 | on | 7.95 | 12.7/13.4/16.4/35.8 | 0.4/0.9/1.2/5.2 | 0.4 | 0.0 | 0.9 | 12.5 |
+| 10/20/0 | 8 | off | 7.99 | 11.7/12.3/13.2/423.6 | 0.0/0.0/0.0/244.2 | 0.3 | 0.0 | 0.0 | 12.2 |
+| 10/20/0 | 20 | on | 9.41 | 179.1/183.1/184.1/191.1 | 107.6/110.5/111.8/115.0 | 25.4 | 109.3 | 2.4 | 54.8 |
+| 10/20/0 | 20 | off | 9.41 | 179.2/182.9/183.9/184.5 | 107.7/110.7/111.7/114.3 | 25.9 | 109.4 | 2.7 | 54.7 |
+| 10/20/0 | sat | on | 9.41 | 182.3/189.3/190.4/191.4 | 108.5/110.8/111.2/119.4 | 27.3 | 109.0 | 2.5 | 54.6 |
+| 10/20/0 | sat | off | 9.41 | 182.3/189.6/190.5/191.7 | 108.6/110.6/111.5/120.7 | 27.1 | 109.1 | 2.6 | 54.7 |
+| 10/50/0 | 0 | on | 0.00 | 74.6/129.8/131.4/132.7 | 44.2/99.2/102.3/104.5 | 4.5 | 0.0 | 99.1 | 27.8 |
+| 10/50/0 | 0 | off | 0.00 | 29.1/31.2/32.1/128.6 | 0.0/0.0/0.2/0.6 | 4.5 | 0.0 | 0.0 | 27.4 |
+| 10/50/0 | 2 | on | 2.00 | 28.3/31.0/31.7/37.8 | 1.5/3.9/4.8/6.8 | 1.1 | 0.0 | 3.9 | 27.5 |
+| 10/50/0 | 2 | off | 2.00 | 26.8/28.3/29.0/84.3 | 0.0/0.0/0.1/0.3 | 1.1 | 0.0 | 0.0 | 27.3 |
+| 10/50/0 | 8 | on | 8.00 | 27.3/28.6/28.9/165.4 | 0.5/0.9/1.0/3.2 | 0.3 | 0.0 | 0.9 | 27.7 |
+| 10/50/0 | 8 | off | 7.99 | 26.3/27.4/28.0/186.9 | 0.0/0.0/0.1/92.7 | 0.3 | 0.0 | 0.0 | 27.2 |
+| 10/50/0 | 20 | on | 9.41 | 164.1/168.4/169.5/269.8 | 107.9/111.1/112.1/214.6 | 25.8 | 109.3 | 2.5 | 39.7 |
+| 10/50/0 | 20 | off | 9.41 | 164.1/168.1/169.3/188.8 | 107.8/111.0/112.3/135.1 | 25.5 | 109.3 | 2.7 | 39.6 |
+| 10/50/0 | sat | on | 9.41 | 167.6/174.7/175.7/995.8 | 108.5/110.6/111.5/611.4 | 27.1 | 109.1 | 3.0 | 39.6 |
+| 10/50/0 | sat | off | 9.41 | 167.7/174.7/175.8/294.8 | 108.6/110.7/112.2/202.7 | 27.5 | 109.1 | 2.7 | 39.9 |
+| 10/20/1 | 0 | on | 0.00 | 68.7/122.2/136.6/476.5 | 43.4/102.8/121.6/264.0 | 4.6 | 0.0 | 102.8 | 19.2 |
+| 10/20/1 | 0 | off | 0.00 | 13.5/16.5/77.5/118.6 | 0.0/0.0/0.1/0.2 | 4.5 | 0.0 | 0.0 | 13.2 |
+| 10/20/1 | 2 | on | 2.00 | 13.6/29.0/49.0/91.7 | 1.6/4.6/4.9/66.5 | 1.0 | 0.0 | 4.6 | 28.8 |
+| 10/20/1 | 2 | off | 2.00 | 11.8/40.1/57.4/104.5 | 0.0/19.1/32.2/91.5 | 1.0 | 0.0 | 19.1 | 33.7 |
+| 10/20/1 | 8 | on | 4.74 | 369.3/558.0/587.2/708.4 | 315.6/488.4/523.3/618.1 | 83.0 | 348.9 | 188.3 | 37.6 |
+| 10/20/1 | 8 | off | 4.85 | 365.6/566.3/592.1/739.7 | 310.1/495.4/518.4/650.0 | 80.0 | 328.7 | 189.6 | 36.7 |
+| 10/20/1 | 20 | on | 4.68 | 368.2/613.5/646.9/755.2 | 298.2/514.2/562.5/657.7 | 91.6 | 359.7 | 201.7 | 37.8 |
+| 10/20/1 | 20 | off | 4.68 | 354.2/623.7/653.0/744.1 | 298.5/533.6/574.6/645.2 | 88.5 | 367.7 | 196.8 | 35.0 |
+| 10/20/1 | sat | on | 4.78 | 349.4/493.2/511.2/714.1 | 288.1/427.3/431.8/632.5 | 76.2 | 306.8 | 164.4 | 35.6 |
+| 10/20/1 | sat | off | 4.77 | 351.3/494.3/511.4/712.4 | 292.3/429.6/448.5/617.7 | 77.0 | 301.6 | 167.6 | 37.6 |
+
+**Occupancy** (median/p95/peak, KiB except message and credit counts):
+
+| Path | Bulk | Nagle | Socket (partial) | Bridge | Unsent | Unacked | RX bridge | RX ooseq | Internal | Messages (count) | Credits (count) |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| 2/20/0 | 0 | on | 0.0/0.0/0.2 | 0.0/0.0/0.2 | 0.4/1.0/1.0 | 1.0/2.2/2.2 | 0.0/0.0/1.1 | 0.0/0.0/0.0 | 0.4/1.0/1.0 | 0/0/1 | 1/1/2 |
+| 2/20/0 | 0 | off | 0.0/0.0/0.2 | 0.0/0.0/0.2 | 0.0/0.0/0.0 | 0.4/0.6/1.0 | 0.0/0.0/0.2 | 0.0/0.0/0.0 | 0.0/0.0/0.2 | 0/0/1 | 1/1/2 |
+| 2/20/0 | 2 | on | 0.0/4.9/17.0 | 2.3/37.8/45.1 | 1.5/1.5/2.2 | 74.0/74.8/76.2 | 0.0/0.0/2.2 | 0.0/0.0/0.0 | 4.1/39.8/47.3 | 3/8/8 | 4/8/8 |
+| 2/20/0 | 2 | off | 1.2/9.8/17.2 | 21.8/58.6/67.3 | 1.5/2.2/3.7 | 74.8/74.8/76.2 | 0.0/1.1/1.4 | 0.0/0.0/0.0 | 23.2/60.1/69.5 | 8/8/8 | 8/8/8 |
+| 2/20/0 | 8 | on | 24.6/25.9/26.4 | 120.1/127.2/128.0 | 1.5/2.2/2.6 | 74.8/74.8/76.2 | 0.0/0.0/1.1 | 0.0/0.0/0.0 | 121.6/128.8/130.2 | 8/8/8 | 8/8/8 |
+| 2/20/0 | 8 | off | 24.7/26.0/26.4 | 119.9/127.2/128.0 | 1.5/2.2/2.6 | 74.8/74.8/76.2 | 0.0/1.1/1.1 | 0.0/0.0/0.0 | 121.4/128.8/130.2 | 8/8/8 | 8/8/8 |
+| 2/20/0 | 20 | on | 25.0/26.2/26.4 | 119.9/127.2/128.0 | 1.5/2.2/2.6 | 74.8/74.8/76.2 | 0.0/1.1/1.1 | 0.0/0.0/0.0 | 121.5/128.7/130.2 | 8/8/8 | 8/8/8 |
+| 2/20/0 | 20 | off | 25.0/26.2/27.1 | 119.9/127.0/128.0 | 1.5/2.2/4.5 | 74.8/74.8/76.2 | 0.0/1.1/1.1 | 0.0/0.0/0.0 | 121.5/128.8/130.7 | 8/8/8 | 8/8/8 |
+| 2/20/0 | sat | on | 25.3/26.3/26.4 | 119.9/127.3/128.0 | 1.5/2.2/2.6 | 74.8/74.8/76.2 | 0.0/0.0/1.1 | 0.0/0.0/0.0 | 121.6/128.8/130.2 | 8/8/8 | 8/8/8 |
+| 2/20/0 | sat | off | 25.4/26.3/26.4 | 119.8/127.2/128.0 | 1.5/2.2/2.2 | 74.8/74.8/76.2 | 0.0/0.0/1.1 | 0.0/0.0/0.0 | 121.4/128.8/130.2 | 8/8/8 | 8/8/8 |
+| 10/20/0 | 0 | on | 0.0/0.0/0.2 | 0.0/0.0/0.2 | 0.4/1.0/1.0 | 1.0/2.1/2.2 | 0.0/0.0/1.1 | 0.0/0.0/0.0 | 0.4/1.0/1.0 | 0/0/1 | 1/1/2 |
+| 10/20/0 | 0 | off | 0.0/0.0/0.2 | 0.0/0.0/0.2 | 0.0/0.0/0.0 | 0.4/0.6/0.6 | 0.0/0.0/0.2 | 0.0/0.0/0.0 | 0.0/0.0/0.2 | 0/0/1 | 1/1/2 |
+| 10/20/0 | 2 | on | 0.0/0.0/2.5 | 0.0/0.0/1.2 | 0.6/1.1/1.1 | 6.7/7.8/10.0 | 0.0/0.0/2.2 | 0.0/0.0/0.0 | 0.6/1.1/1.8 | 0/0/1 | 1/1/2 |
+| 10/20/0 | 2 | off | 0.0/0.0/3.5 | 0.0/0.0/2.3 | 0.0/0.0/0.0 | 6.1/6.3/10.1 | 0.0/0.0/1.4 | 0.0/0.0/0.0 | 0.0/0.0/2.3 | 0/0/1 | 1/1/2 |
+| 10/20/0 | 8 | on | 0.0/1.2/10.7 | 0.0/0.0/1.4 | 0.6/1.1/1.1 | 23.4/24.6/32.4 | 0.0/1.1/3.3 | 0.0/0.0/0.0 | 0.6/1.1/2.5 | 0/0/1 | 1/1/2 |
+| 10/20/0 | 8 | off | 0.0/1.2/27.1 | 0.0/0.0/124.9 | 0.0/0.0/3.2 | 22.5/23.7/76.2 | 0.0/1.2/3.7 | 0.0/0.0/0.0 | 0.0/0.0/126.4 | 0/0/8 | 1/1/8 |
+| 10/20/0 | 20 | on | 26.2/27.1/28.1 | 119.9/127.1/128.0 | 1.5/2.6/3.7 | 74.8/74.8/76.2 | 0.0/0.0/5.6 | 0.0/0.0/0.0 | 121.5/128.8/131.3 | 8/8/8 | 8/8/8 |
+| 10/20/0 | 20 | off | 26.2/27.1/28.1 | 119.9/127.2/128.0 | 1.5/2.6/4.8 | 74.8/74.8/76.2 | 0.0/0.0/2.2 | 0.0/0.0/0.0 | 121.6/128.8/131.1 | 8/8/8 | 8/8/8 |
+| 10/20/0 | sat | on | 26.8/27.9/28.1 | 120.0/127.1/128.0 | 1.5/2.6/4.8 | 74.8/74.8/76.2 | 0.0/0.0/3.3 | 0.0/0.0/0.0 | 121.5/128.8/131.3 | 8/8/8 | 8/8/8 |
+| 10/20/0 | sat | off | 26.8/28.0/28.1 | 119.9/127.2/128.0 | 1.5/2.6/4.8 | 74.8/74.8/76.2 | 0.0/0.0/3.3 | 0.0/0.0/0.0 | 121.7/128.9/131.3 | 8/8/8 | 8/8/8 |
+| 10/50/0 | 0 | on | 0.0/0.0/0.2 | 0.0/0.0/0.2 | 0.4/1.0/1.0 | 0.8/2.1/2.1 | 0.0/0.0/1.1 | 0.0/0.0/0.0 | 0.4/1.0/1.0 | 0/0/1 | 1/1/1 |
+| 10/50/0 | 0 | off | 0.0/0.0/0.2 | 0.0/0.0/0.2 | 0.0/0.0/0.0 | 0.6/0.8/1.6 | 0.0/0.0/0.2 | 0.0/0.0/0.0 | 0.0/0.0/0.2 | 0/0/1 | 1/1/1 |
+| 10/50/0 | 2 | on | 0.0/0.0/2.5 | 0.0/0.0/1.2 | 0.6/1.1/1.1 | 14.5/15.6/16.7 | 0.0/0.0/2.2 | 0.0/0.0/0.0 | 0.6/1.1/2.2 | 0/0/1 | 1/1/2 |
+| 10/50/0 | 2 | off | 0.0/0.0/1.4 | 0.0/0.0/1.2 | 0.0/0.0/0.0 | 13.5/14.6/14.9 | 0.0/0.0/1.4 | 0.0/0.0/0.0 | 0.0/0.0/1.2 | 0/0/1 | 1/1/2 |
+| 10/50/0 | 8 | on | 0.0/1.2/6.1 | 0.0/0.0/1.2 | 0.5/1.1/1.1 | 51.3/53.6/63.6 | 0.0/1.1/3.3 | 0.0/0.0/0.0 | 0.5/1.1/2.3 | 0/0/1 | 1/1/2 |
+| 10/50/0 | 8 | off | 0.0/1.2/26.2 | 0.0/0.0/53.5 | 0.0/0.0/3.7 | 51.0/52.2/76.2 | 0.0/1.2/3.5 | 0.0/0.0/0.0 | 0.0/0.0/54.6 | 0/0/8 | 1/1/8 |
+| 10/50/0 | 20 | on | 26.2/27.1/28.1 | 119.9/127.2/128.0 | 1.5/2.6/3.7 | 74.8/74.8/76.2 | 0.0/0.0/2.2 | 0.0/0.0/0.0 | 121.6/128.8/131.3 | 8/8/8 | 8/8/8 |
+| 10/50/0 | 20 | off | 26.2/27.1/28.1 | 119.9/127.1/128.0 | 1.5/2.6/4.8 | 74.8/74.8/76.2 | 0.0/1.1/4.5 | 0.0/0.0/0.0 | 121.5/128.9/132.8 | 8/8/8 | 8/8/8 |
+| 10/50/0 | sat | on | 26.8/27.9/28.1 | 119.9/127.3/128.0 | 1.5/2.6/17.9 | 74.8/74.8/76.2 | 0.0/1.1/27.9 | 0.0/0.0/0.0 | 121.7/128.9/137.8 | 8/8/8 | 8/8/8 |
+| 10/50/0 | sat | off | 26.8/27.9/28.1 | 119.8/127.2/128.0 | 1.5/2.6/4.5 | 74.8/74.8/76.2 | 0.0/0.0/2.2 | 0.0/0.0/0.0 | 121.6/128.8/131.0 | 8/8/8 | 8/8/8 |
+| 10/20/1 | 0 | on | 0.0/0.0/1.8 | 0.0/0.0/0.2 | 0.4/1.0/1.1 | 1.0/2.2/4.9 | 0.0/0.0/4.7 | 0.0/0.0/3.3 | 0.4/1.0/1.2 | 0/0/1 | 1/1/2 |
+| 10/20/1 | 0 | off | 0.0/0.0/0.2 | 0.0/0.0/0.2 | 0.0/0.0/0.0 | 0.4/0.6/1.4 | 0.0/0.0/1.0 | 0.0/0.0/0.8 | 0.0/0.0/0.2 | 0/0/0 | 1/1/1 |
+| 10/20/1 | 2 | on | 0.0/0.0/1.4 | 0.0/0.0/1.2 | 0.6/1.1/17.3 | 6.7/8.9/20.1 | 0.0/0.0/8.9 | 0.0/2.2/13.1 | 0.6/1.1/17.3 | 0/0/1 | 1/1/2 |
+| 10/20/1 | 2 | off | 0.0/0.0/1.4 | 0.0/0.0/1.2 | 0.0/4.9/23.9 | 6.1/10.0/17.0 | 0.0/0.0/1.4 | 0.0/3.8/14.6 | 0.0/4.9/23.9 | 0/0/0 | 1/1/1 |
+| 10/20/1 | 8 | on | 23.9/26.4/27.1 | 115.7/126.3/128.0 | 61.7/68.4/71.8 | 14.5/26.8/72.6 | 0.0/0.0/3.3 | 0.0/12.3/46.9 | 176.4/190.2/197.3 | 8/8/8 | 8/8/8 |
+| 10/20/1 | 8 | off | 23.8/26.4/27.1 | 116.3/126.7/128.0 | 61.7/68.4/71.8 | 14.5/29.0/72.6 | 0.0/0.0/2.2 | 0.0/12.3/48.0 | 177.5/190.1/198.1 | 8/8/8 | 8/8/8 |
+| 10/20/1 | 20 | on | 25.9/27.0/28.1 | 118.2/126.9/128.0 | 60.6/68.4/71.8 | 15.6/30.1/55.8 | 0.0/0.0/36.8 | 0.0/15.6/46.9 | 177.7/189.8/198.3 | 8/8/8 | 8/8/8 |
+| 10/20/1 | 20 | off | 25.8/27.0/28.1 | 118.0/126.9/128.0 | 60.6/68.4/71.8 | 15.6/30.1/56.9 | 0.0/0.0/34.6 | 0.0/15.6/46.9 | 178.1/190.9/198.3 | 8/8/8 | 8/8/8 |
+| 10/20/1 | sat | on | 26.2/27.1/28.1 | 117.7/126.2/128.0 | 60.6/67.3/70.7 | 15.6/25.7/54.7 | 0.0/0.0/5.6 | 0.0/12.3/42.4 | 178.2/189.1/198.4 | 8/8/8 | 8/8/8 |
+| 10/20/1 | sat | off | 26.3/27.1/28.1 | 117.9/126.6/128.0 | 60.6/67.3/70.7 | 15.6/25.7/54.7 | 0.0/0.0/35.7 | 0.0/12.3/42.4 | 178.2/190.0/197.0 | 8/8/8 | 8/8/8 |
+
+### Verdict
+
+**Add an opt-in per-stream backlog query first; defer the writable low-water
+contract.** Compare the `Internal` p95 against the Nagle-off small-only p95
+on the same path (under 0.1 ms in each median baseline). With 20 Mbit/s offered
+on the 10 Mbit/s lossless paths at either RTT, the increment was about **111 ms**:
+each run's p95 was 110–112 ms and the median run p95 occupancy was **129 KiB**
+of bridge plus never-sent TCP payload. The bridge dominated the delay. At
+8 Mbit/s and 1% forward loss on the 10 Mbit/s / 20 ms path, goodput fell to
+4.85 Mbit/s; the increment was **495 ms** and the not-sent p95 was **190 KiB**
+(198 KiB peak), split between the bridge and lwIP. Even the 2 Mbit/s paced
+sender on the 2 Mbit/s link added **251 ms** at p95, with 60 KiB at p95: by the
+time headers and small messages are counted the path is already oversubscribed.
+Saturating that path raised the increment to **545 ms** at about 129 KiB p95.
+
+With lossless pacing at 8 Mbit/s on the 10 Mbit/s paths, the median internal
+p95 was under 0.1 ms at either RTT. Do not infer a tail bound: one 20 ms RTT run
+had a 213 ms internal p95, 5.07 Mbit/s goodput, no injected drops, and a
+134 ms maximum late wake in the emulator (1–4 ms in the other four runs in
+that cell). The run stays in the table; the diagnostics do not identify the
+cause of the stall. The largest delivery wake lateness anywhere was 147 ms.
+The oversupply verdict does not rely on that outlier. Nagle-on by itself adds
+99–103 ms internal p95 in the small-only cells, almost entirely inside lwIP.
+It does not explain the backlogs above: the Nagle-off runs crossed the 100 ms
+threshold and similarly overloaded Nagle-on runs also queued. Changing Nagle
+also changes packetization, so the two modes' quantiles are not additive.
+
+A query should take a live, generation-bound stream handle, return a timestamped
+owner snapshot of bridge bytes not yet copied and lwIP bytes never sent, and
+report sent-but-not-cumulatively-ACKed bytes separately. Retransmits must not
+count again as not-sent. Keep local socket occupancy separate and optional
+(partial where available); this is advisory information, not a writable or
+latency guarantee. A caller can reduce or defer **future** bulk writes before
+they share the ordered stream with small messages. It cannot overtake already
+ordered data or remove path/receiver delay. Do not change `POLLOUT`, couple
+bridge credits to ACKs, or shrink the tuned TCP window. If a query proves
+insufficient, consider a separate opt-in, edge-triggered not-sent threshold
+notification rather than silently changing fd writability. No production or
+public API change in this task.
+
 ## Deep optimization pass: nostrc-u19cz (summary)
 
 This pass ran from 2026-11-19 to 2026-11-20, before fipsd 0.1.0. It started

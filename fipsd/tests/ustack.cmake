@@ -184,4 +184,5 @@ if(NOT WIN32) # Winsock SOCKETs are not POSIX file descriptors.
   add_test(NAME FipsdUstackStopDupCloseTest COMMAND fipsd_ustack_stop_test dup-close tcp)
   set_tests_properties(FipsdUstackStopDupCloseTest PROPERTIES
     TIMEOUT 300 LABELS "fips;ipv6;node;ustack" ENVIRONMENT "FIPSD_WORKERS=2")
+  include(${CMAKE_CURRENT_LIST_DIR}/ustack_queue_perf.cmake)
 endif()
