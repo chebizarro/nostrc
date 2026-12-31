@@ -1577,7 +1577,8 @@ remains SIGHUP, diagnostics use `probe_start/poll/cancel`, filters use
 ### Command/provider boundary
 
 `control/snapshot.h` defines `fipsd_control_provider`: a synchronized retained
-load of an immutable `fipsd_control_snapshot`, plus a live-command method.
+load of an immutable `fipsd_control_snapshot`, a live-command method, and an
+optional read-only peer wait method.
 Snapshots may be published through GoSwap; their GoRefPtr is held through
 serialization. Typed status/routing/cache/connection/transport/native/history
 fields are rendered here. Conditional peer/session/link/MMP/tree/bloom/ACL
@@ -1621,6 +1622,29 @@ otherwise. `{"reset": true}` starts a new window after the read. The daemon's
 long-lived fibers carry the roles `dispatch`, `udp-rx`, `native-rx`,
 `native-feed`, `native-read` and `timer` (`src/runtime.h`); with statistics on,
 shutdown also writes the current window's statistics to stderr.
+
+### Waiting for peer readiness (`nostrc-r4kw7`)
+
+`wait_peer` is a fipsd extension to the control protocol. Send one JSON line
+with `command: "wait_peer"` and `params` containing an `npub` and a required
+non-negative integer `timeout_ms`. Zero checks the current snapshot without
+waiting. Longer waits are capped at 4500 ms, leaving room in the 5-second
+execution budget. The daemon replies immediately if the peer is ready;
+otherwise, snapshot publication wakes the request to check again. The command
+does not initiate a connection or keep the socket open after the reply.
+
+A peer is ready when its `show_peers` row has `connected`, `active`, or `stale`
+connectivity and a numeric or non-empty string `link_id`. A peer or session row
+without a usable link is `converging`, including an established session without
+such a link. If neither row exists, the state is `not_found`.
+
+Ready returns `{"status":"ok","data":{"last_state":"ready","ready":true,"timed_out":false}}`.
+Expiry also succeeds at the protocol level, for example
+`{"status":"ok","data":{"last_state":"converging","ready":false,"timed_out":true}}`.
+`last_state` is the last state observed by the request, not a promise that it
+will persist. Invalid parameters or exceeding the 16 concurrent pending waits
+return an error. Shutdown cancels pending waits and may close the socket before
+a reply is delivered. Older daemons reject `wait_peer` as an unknown command.
 
 ### Control verification
 

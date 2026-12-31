@@ -44,11 +44,15 @@
 #define HMOD "node"
 #define FIPSD_HANDLERS_WIRE 2048u
 #define FIPSD_HANDLERS_PENDING_MAX 16u
+#define FIPSD_HANDLERS_PEER_WAIT_MAX 16u
 #define FIPSD_HANDLERS_COORD_ADDRS 80u
 #define FIPSD_HANDLERS_PROBE_JOBS FIPS_PROBE_MAX_CONCURRENT_PROBES
 #define FIPSD_HANDLERS_DATAGRAM_MAX 1400u
 
 typedef struct fipsd_node_handlers handlers;
+#ifdef FIPSD_TEST_HOOKS
+extern void (*fipsd_test_peer_before_park)(void);
+#endif
 /* Outbound carrier transaction and IK credentials. Once connected, settle
  * owns the transcript, index lease and all handshake timers. */
 typedef struct pending_leg {
@@ -414,6 +418,8 @@ struct fipsd_node_handlers {
     fipsd_stats_views stats_views; /* immutable history views for snapshots */
     /* Control */
     GoSwap *snapshot;
+    nsync_mu peer_wait_mu;
+    GoChannel *peer_waiters[FIPSD_HANDLERS_PEER_WAIT_MAX]; /* guarded by peer_wait_mu */
     bool dirty;
     GoChannel *commands, *notices;
     struct host_notice *host_notice_head, *host_notice_tail;

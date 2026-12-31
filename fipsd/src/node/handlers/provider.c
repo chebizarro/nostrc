@@ -548,6 +548,12 @@ void hs_publish(handlers *h, fips_instant now)
     if (!x) return;
     if (!go_swap_store(h->snapshot, x)) { snap_free(x); return; }
     ++h->snapshot_generation; h->dirty = false;
+    /* Each waiter has its own buffered pulse. Do not wait for any receiver
+     * or run a readiness check on the dispatcher. */
+    nsync_mu_lock(&h->peer_wait_mu);
+    for (size_t i = 0; i < FIPSD_HANDLERS_PEER_WAIT_MAX; ++i)
+        if (h->peer_waiters[i]) (void)go_channel_try_send(h->peer_waiters[i], h);
+    nsync_mu_unlock(&h->peer_wait_mu);
     if (h->cfg.published) (void)go_channel_try_send(h->cfg.published, h);
 }
 static GoRefPtr acquire(void *user) { handlers *h = user; return go_swap_load(h->snapshot); }
@@ -558,10 +564,122 @@ static json_t *command(void *user, const char *name, const json_t *params, const
     if (!h->attached) return NULL;
     return hs_control_enqueue(h, name, params, rc);
 }
+typedef enum { PEER_NOT_FOUND, PEER_CONVERGING, PEER_READY } peer_readiness;
+
+static const json_t *peer_row(const json_t *rows, const char *npub)
+{
+    size_t i;
+    json_t *row;
+    json_array_foreach(rows, i, row) {
+        const char *key = json_string_value(json_object_get(row, "npub"));
+        if (key && strcmp(key, npub) == 0) return row;
+    }
+    return NULL;
+}
+
+static peer_readiness peer_state(handlers *h, const char *npub)
+{
+    GoRefPtr ref = acquire(h);
+    const fipsd_control_snapshot *s = ref.ptr;
+    const json_t *row = s ? peer_row(s->peers, npub) : NULL;
+    peer_readiness state = PEER_NOT_FOUND;
+    if (row) {
+        const char *conn = json_string_value(json_object_get(row, "connectivity"));
+        const json_t *link = json_object_get(row, "link_id");
+        bool usable = conn && (!strcmp(conn, "connected") || !strcmp(conn, "active") || !strcmp(conn, "stale"));
+        bool has_link = json_is_number(link) || json_string_length(link) > 0;
+        state = usable && has_link ? PEER_READY : PEER_CONVERGING;
+    } else if (s && peer_row(s->sessions, npub)) {
+        state = PEER_CONVERGING;
+    }
+    go_refptr_release(&ref);
+    return state;
+}
+
+static uint64_t peer_wait_now_ns(void)
+{
+    struct timespec t;
+    if (clock_gettime(CLOCK_MONOTONIC, &t) != 0) abort();
+    return (uint64_t)t.tv_sec * UINT64_C(1000000000) + (uint64_t)t.tv_nsec;
+}
+
+#ifdef FIPSD_TEST_HOOKS
+void (*fipsd_test_peer_before_park)(void);
+#endif
+
+static json_t *wait_peer(void *user, const char *npub, uint64_t timeout_ms,
+                         const fipsd_control_request_context *rc)
+{
+    handlers *h = user;
+    if (!h->attached) return fipsd_control_error("subsystem not started");
+    fips_peer_identity peer;
+    if (fips_peer_identity_from_npub(h->secp, npub, strlen(npub), &peer) != FIPS_IDENTITY_OK)
+        return fipsd_control_error("invalid npub");
+    char canonical[FIPS_NIP19_CAPACITY];
+    if (fips_peer_identity_npub(&peer, canonical, sizeof canonical) != FIPS_IDENTITY_OK)
+        return fipsd_control_error("invalid npub");
+
+    const uint64_t ns_per_ms = UINT64_C(1000000);
+    uint64_t deadline = peer_wait_now_ns() + timeout_ms * ns_per_ms;
+    if (rc && rc->deadline_ns) {
+        const uint64_t headroom = FIPSD_CONTROL_WAIT_REPLY_HEADROOM_MS * ns_per_ms;
+        uint64_t latest = rc->deadline_ns > headroom ? rc->deadline_ns - headroom : 0;
+        if (deadline > latest) deadline = latest;
+    }
+    GoContext *shutdown = rc ? rc->shutdown : NULL;
+    peer_readiness state = peer_state(h, canonical);
+    if (state != PEER_READY && peer_wait_now_ns() < deadline &&
+        !(shutdown && go_context_is_canceled(shutdown))) {
+        GoChannel *pulse = go_channel_create(1);
+        if (!pulse) return NULL;
+        nsync_mu_lock(&h->peer_wait_mu);
+        size_t slot = 0;
+        while (slot < FIPSD_HANDLERS_PEER_WAIT_MAX && h->peer_waiters[slot]) ++slot;
+        if (slot < FIPSD_HANDLERS_PEER_WAIT_MAX) h->peer_waiters[slot] = pulse;
+        nsync_mu_unlock(&h->peer_wait_mu);
+        if (slot == FIPSD_HANDLERS_PEER_WAIT_MAX) {
+            go_channel_free(pulse);
+            return fipsd_control_error("too many peer readiness waiters");
+        }
+
+        void *token = NULL;
+        GoSelectCase cases[] = {
+            {GO_SELECT_RECEIVE, pulse, NULL, &token},
+            {GO_SELECT_RECEIVE, shutdown ? go_context_done(shutdown) : NULL, NULL, &token},
+        };
+        /* Recheck after registration. A later publication leaves a buffered
+         * pulse even if the fiber has not entered select yet. */
+#ifdef FIPSD_TEST_HOOKS
+        bool first_check = true;
+#endif
+        while (!(shutdown && go_context_is_canceled(shutdown))) {
+            state = peer_state(h, canonical);
+            if (state == PEER_READY) break;
+#ifdef FIPSD_TEST_HOOKS
+            if (first_check && fipsd_test_peer_before_park) fipsd_test_peer_before_park();
+            first_check = false;
+#endif
+            uint64_t now = peer_wait_now_ns();
+            if (now >= deadline || deadline - now < ns_per_ms) break;
+            GoSelectResult r = go_select_timeout(cases, shutdown ? 2 : 1, (deadline - now) / ns_per_ms);
+            if (r.selected_case != 0) break;
+        }
+        nsync_mu_lock(&h->peer_wait_mu);
+        h->peer_waiters[slot] = NULL;
+        nsync_mu_unlock(&h->peer_wait_mu);
+        go_channel_free(pulse);
+    }
+    if (shutdown && go_context_is_canceled(shutdown)) return fipsd_control_error("node shutting down");
+    bool ready = state == PEER_READY;
+    return fipsd_control_ok(json_pack("{s:b,s:b,s:s}", "ready", ready, "timed_out", !ready,
+        "last_state", ready ? "ready" : state == PEER_CONVERGING ? "converging" : "not_found"));
+}
+
 fipsd_control_provider fipsd_node_handlers_provider(fipsd_node_handlers *h)
-{ return (fipsd_control_provider){.user = h, .acquire = acquire, .command = command}; }
+{ return (fipsd_control_provider){.user = h, .acquire = acquire, .command = command, .wait_peer = wait_peer}; }
 bool hs_provider_init(handlers *h)
 {
+    nsync_mu_init(&h->peer_wait_mu);
     h->snapshot = go_swap_create(NULL, snap_free);
     return h->snapshot != NULL && fipsd_stats_views_init(&h->stats_views, h->cfg.peer_capacity);
 }
