@@ -67,18 +67,19 @@ static json_t *live_validate(const char *name, const json_t *params)
 static json_t *wait_peer(const fipsd_control_provider *provider, const json_t *params,
                          const fipsd_control_request_context *context)
 {
+    /* Upstream's error texts: as for probe_start and probe_poll. */
+    if (!params) return fipsd_control_error("missing params for wait_peer");
     const json_t *value = json_object_get(params, "npub");
     const char *npub = json_string_value(value);
     if (!npub) return missing("npub");
-    if (!*npub || strlen(npub) != json_string_length(value))
-        return fipsd_control_error("invalid npub");
     const json_t *timeout = json_object_get(params, "timeout_ms");
-    if (!json_is_integer(timeout) || json_integer_value(timeout) < 0)
-        return fipsd_control_error("'timeout_ms' must be a non-negative integer");
+    if (!json_is_integer(timeout) || json_integer_value(timeout) < 0) return missing("timeout_ms");
     uint64_t ms = (uint64_t)json_integer_value(timeout);
     if (ms > FIPSD_CONTROL_WAIT_PEER_MAX_MS) ms = FIPSD_CONTROL_WAIT_PEER_MAX_MS;
     if (!provider || !provider->wait_peer) return fipsd_control_error("subsystem not started");
-    return provider->wait_peer(provider->user, npub, ms, context);
+    /* The full JSON length: the parser already refuses \u0000, but a NUL must
+     * never truncate the npub that is decoded. */
+    return provider->wait_peer(provider->user, npub, json_string_length(value), ms, context);
 }
 /* C-only diagnostic `sched_stats` (nostrc-u19cz.23): the current window of
  * libgo's opt-in scheduler statistics (placement per fiber role, wake counts),

@@ -1645,8 +1645,11 @@ Ready returns `{"status":"ok","data":{"last_state":"ready","ready":true,"timed_o
 Expiry also succeeds at the protocol level, for example
 `{"status":"ok","data":{"last_state":"converging","ready":false,"timed_out":true}}`.
 `last_state` is the last state observed by the request, not a promise that it
-will persist. Invalid parameters or exceeding the 16 concurrent pending waits
-return an error. Shutdown cancels pending waits and may close the socket before
+will persist. Errors use upstream's texts for the same faults, as `probe_start`
+and `probe_poll` answer them: `missing params for wait_peer`, `missing 'npub'
+parameter`, `missing 'timeout_ms' parameter` (absent, negative or not an
+integer) and `invalid peer npub: <reason>`. A 17th concurrent wait is refused
+with `too many waits in flight`. Shutdown cancels pending waits and may close the socket before
 a reply is delivered. Older fipsd daemons and the upstream Rust daemon reject `wait_peer` as an
 unknown command, so clients keep a bounded polling fallback for that reply.
 
