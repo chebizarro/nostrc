@@ -607,17 +607,22 @@ static uint64_t peer_wait_now_ns(void)
 void (*fipsd_test_peer_before_park)(void);
 #endif
 
-static json_t *wait_peer(void *user, const char *npub, uint64_t timeout_ms,
+static json_t *wait_peer(void *user, const char *npub, size_t npub_len, uint64_t timeout_ms,
                          const fipsd_control_request_context *rc)
 {
     handlers *h = user;
     if (!h->attached) return fipsd_control_error("subsystem not started");
     fips_peer_identity peer;
-    if (fips_peer_identity_from_npub(h->secp, npub, strlen(npub), &peer) != FIPS_IDENTITY_OK)
-        return fipsd_control_error("invalid npub");
+    char reason[FIPSD_CONTROL_NPUB_REASON];
+    if (!fipsd_control_npub_parse(h->secp, npub, npub_len, &peer, reason, sizeof reason)) {
+        /* probe_start's wording and upstream's IdentityError text. */
+        char message[sizeof "invalid peer npub: " + FIPSD_CONTROL_NPUB_REASON];
+        snprintf(message, sizeof message, "invalid peer npub: %s", reason);
+        return fipsd_control_error(message);
+    }
     char canonical[FIPS_NIP19_CAPACITY];
     if (fips_peer_identity_npub(&peer, canonical, sizeof canonical) != FIPS_IDENTITY_OK)
-        return fipsd_control_error("invalid npub");
+        return fipsd_control_error("invalid peer npub: encoding failed");
 
     const uint64_t ns_per_ms = UINT64_C(1000000);
     uint64_t deadline = peer_wait_now_ns() + timeout_ms * ns_per_ms;
@@ -639,7 +644,7 @@ static json_t *wait_peer(void *user, const char *npub, uint64_t timeout_ms,
         nsync_mu_unlock(&h->peer_wait_mu);
         if (slot == FIPSD_HANDLERS_PEER_WAIT_MAX) {
             go_channel_free(pulse);
-            return fipsd_control_error("too many peer readiness waiters");
+            return fipsd_control_error("too many waits in flight");
         }
 
         void *token = NULL;
