@@ -251,7 +251,7 @@ static void deadline_fiber(void *arg)
             {.op=GO_SELECT_RECEIVE, .chan=c->phases, .recv_buf=&token},
             {.op=GO_SELECT_RECEIVE, .chan=go_context_done(ctx), .recv_buf=&token}
         };
-        GoSelectResult r = go_select_timeout(cases, 2, FIPSD_CONTROL_IO_TIMEOUT_MS);
+        GoSelectResult r = go_select_timeout(cases, 2, phase == 1 ? FIPSD_CONTROL_EXEC_TIMEOUT_MS : FIPSD_CONTROL_IO_TIMEOUT_MS);
         if (r.selected_case == 1 || go_context_is_canceled(ctx)) { shutdown_connection(c, SHUT_RDWR); break; }
         if (r.selected_case == -1) {
             if (phase < 2) {
@@ -315,7 +315,7 @@ static void connection_fiber(void *arg)
     if (atomic_load(&c->read_timeout)) { json_decref(response); response = fipsd_control_error("read timeout"); }
     fipsd_control_request_context request_context = {
         .shutdown=fipsd_runtime_context(c->service->runtime),
-        .deadline_ns=monotonic_ns() + UINT64_C(5000000000)
+        .deadline_ns=monotonic_ns() + FIPSD_CONTROL_EXEC_TIMEOUT_MS * UINT64_C(1000000)
     };
     if (!response) response = fipsd_control_parse_context(&c->service->provider, line, len, &request_context);
     if (atomic_load(&c->execution_timeout) || monotonic_ns() >= request_context.deadline_ns) {

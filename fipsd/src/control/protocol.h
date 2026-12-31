@@ -4,6 +4,9 @@
 #define FIPSD_CONTROL_MAX_REQUEST 4096u
 #define FIPSD_CONTROL_MAX_DEPTH 64u
 #define FIPSD_CONTROL_IO_TIMEOUT_MS 5000
+#define FIPSD_CONTROL_EXEC_TIMEOUT_MS 5000
+#define FIPSD_CONTROL_WAIT_REPLY_HEADROOM_MS 500u
+#define FIPSD_CONTROL_WAIT_PEER_MAX_MS (FIPSD_CONTROL_EXEC_TIMEOUT_MS - FIPSD_CONTROL_WAIT_REPLY_HEADROOM_MS)
 /* Owned JSON responses; caller decrefs. params/request are borrowed. */
 json_t *fipsd_control_ok(json_t *data); /* consumes data */
 json_t *fipsd_control_error(const char *message);

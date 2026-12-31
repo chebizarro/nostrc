@@ -319,6 +319,15 @@ set_tests_properties(FipsdControlCancelTest PROPERTIES TIMEOUT 120 LABELS "fips;
   ENVIRONMENT "FIPSD_WORKERS=2")
 nostrc_describe_test(FipsdControlCancelTest OWNER fipsd TARGETS fipsd_control_cancel_test)
 
+fipsd_unit_test(fipsd_control_wait_peer_test test_control_wait_peer.c)
+target_sources(fipsd_control_wait_peer_test PRIVATE $<TARGET_OBJECTS:fipsd_provider_hooked>)
+target_compile_definitions(fipsd_control_wait_peer_test PRIVATE FIPSD_TEST_HOOKS=1)
+add_dependencies(fipsd_tests fipsd_control_wait_peer_test)
+add_test(NAME FipsdControlWaitPeerTest COMMAND fipsd_control_wait_peer_test)
+set_tests_properties(FipsdControlWaitPeerTest PROPERTIES TIMEOUT 30 LABELS "fips;node;control"
+  ENVIRONMENT "FIPSD_WORKERS=2")
+nostrc_describe_test(FipsdControlWaitPeerTest OWNER fipsd TARGETS fipsd_control_wait_peer_test)
+
 fipsd_unit_test(fipsd_node_stp_acks_test test_node_stp_acks.c)
 target_sources(fipsd_node_stp_acks_test PRIVATE
   "${CMAKE_CURRENT_SOURCE_DIR}/../../libfips-core/tests/fakes/host.c")

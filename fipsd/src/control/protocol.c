@@ -64,6 +64,22 @@ static json_t *live_validate(const char *name, const json_t *params)
     }
     return NULL;
 }
+static json_t *wait_peer(const fipsd_control_provider *provider, const json_t *params,
+                         const fipsd_control_request_context *context)
+{
+    const json_t *value = json_object_get(params, "npub");
+    const char *npub = json_string_value(value);
+    if (!npub) return missing("npub");
+    if (!*npub || strlen(npub) != json_string_length(value))
+        return fipsd_control_error("invalid npub");
+    const json_t *timeout = json_object_get(params, "timeout_ms");
+    if (!json_is_integer(timeout) || json_integer_value(timeout) < 0)
+        return fipsd_control_error("'timeout_ms' must be a non-negative integer");
+    uint64_t ms = (uint64_t)json_integer_value(timeout);
+    if (ms > FIPSD_CONTROL_WAIT_PEER_MAX_MS) ms = FIPSD_CONTROL_WAIT_PEER_MAX_MS;
+    if (!provider || !provider->wait_peer) return fipsd_control_error("subsystem not started");
+    return provider->wait_peer(provider->user, npub, ms, context);
+}
 /* C-only diagnostic `sched_stats` (nostrc-u19cz.23): the current window of
  * libgo's opt-in scheduler statistics (placement per fiber role, wake counts),
  * as libgo renders it. {"reset": true} starts a new window after this read,
@@ -104,6 +120,7 @@ static json_t *dispatch(const fipsd_control_provider *provider, const json_t *re
     const json_t *params = json_object_get(request, "params");
     if (json_is_null(params)) params = NULL;
     if (!strcmp(name, "sched_stats")) return sched_stats(params);
+    if (!strcmp(name, "wait_peer")) return wait_peer(provider, params, context);
 #ifdef FIPSD_ENABLE_PROFILING
     if (!strcmp(name, "profile_tick_on") || !strcmp(name, "profile_tick_off") || !strcmp(name, "profile_tick_status")) {
         GoRefPtr ref = {0};

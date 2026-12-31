@@ -159,5 +159,8 @@ typedef struct fipsd_control_provider {
      * go_blocking_submit. */
     json_t *(*command)(void *user, const char *name, const json_t *params,
                        const fipsd_control_request_context *context);
+    /* Read-only one-shot watch of published peer state, in the request fiber. */
+    json_t *(*wait_peer)(void *user, const char *npub, uint64_t timeout_ms,
+                         const fipsd_control_request_context *context);
 } fipsd_control_provider;
 #endif
