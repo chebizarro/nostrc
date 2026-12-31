@@ -64,7 +64,8 @@ typedef enum {
     REQ_REFUSE_ALWAYS,  /* auth-required: even after AUTH (identity not enough) */
     REQ_BLOCKED,        /* blocked: */
     REQ_RATE_ONCE,      /* first REQ rate-limited:, then EVENT+EOSE */
-    REQ_LIVE           /* initial EOSE only; EVENT is sent later on command */
+    REQ_LIVE,          /* initial EOSE only; EVENT is sent later on command */
+    REQ_SAME_ID        /* invalid signature, valid EVENT, changed content, EOSE */
 } ReqPolicy;
 
 enum { CMD_RECHALLENGE = 1, CMD_DROP = 2, CMD_PUBLISH_OK, CMD_PUBLISH_REJECT, CMD_REPLAY, CMD_LIVE };
@@ -95,6 +96,7 @@ typedef struct {
     atomic_int auth_as_event;  /* kind 22242 inside ["EVENT",...]: must stay 0 */
     struct lws *active;        /* service thread only */
     char *event_json;          /* a signed kind-1 event to serve */
+    char *bad_sig_json, *bad_content_json;
 } Fixture;
 
 typedef struct {
@@ -200,8 +202,12 @@ static void on_req(struct lws *wsi, Conn *c, const char *text) {
         push(wsi, c, fmt("[\"CLOSED\",\"%s\",\"%s\"]", id, closed));
         return;
     }
+    if (policy == REQ_SAME_ID)
+        push(wsi, c, fmt("[\"EVENT\",\"%s\",%s]", id, fx.bad_sig_json));
     if (policy != REQ_LIVE || n > 0)
         push(wsi, c, fmt("[\"EVENT\",\"%s\",%s]", id, fx.event_json));
+    if (policy == REQ_SAME_ID)
+        push(wsi, c, fmt("[\"EVENT\",\"%s\",%s]", id, fx.bad_content_json));
     push(wsi, c, fmt("[\"EOSE\",\"%s\"]", id, NULL));
 }
 
@@ -1169,20 +1175,64 @@ static void handle_state(NostrPoolSubscription *h, NostrRelay *relay, const char
     pthread_cond_broadcast(&obs.cv);
     pthread_mutex_unlock(&obs.mu);
 }
-static NostrPoolSubscription *open_handle(PoolCase *pc, HandleObs *o, bool unique) {
+static NostrPoolSubscription *open_handle_urls(NostrSimplePool *pool, HandleObs *o,
+                                              bool unique, const char **urls) {
     NostrFilters *fs = nostr_filters_new();
     NostrFilter *f = nostr_filter_new();
     int kind = 1;
     nostr_filter_set_kinds(f, &kind, 1);
     CHECK(nostr_filters_add(fs, f));
     nostr_filter_free(f);
-    const char *urls[] = {fx.url, fx.url}; /* duplicate URL must create one REQ */
-    NostrPoolSubscription *h = nostr_simple_pool_subscription_open(pc->pool, urls, 2,
+    NostrPoolSubscription *h = nostr_simple_pool_subscription_open(pool, urls, 2,
         fs, unique, handle_event, handle_state, o);
     CHECK(h);
     nostr_filters_free(fs); /* ownership was copied */
     return h;
 }
+
+static NostrPoolSubscription *open_handle(PoolCase *pc, HandleObs *o, bool unique) {
+    const char *urls[] = {fx.url, fx.url}; /* duplicate URL must create one REQ */
+    return open_handle_urls(pc->pool, o, unique, urls);
+}
+
+static void test_handle_wire_dedup(void) {
+    NostrEvent *ev = nostr_event_new();
+    CHECK(ev && nostr_event_deserialize(ev, fx.event_json) == 0);
+    ev->sig[0] = ev->sig[0] == '0' ? '1' : '0';
+    CHECK(nostr_event_validate(ev, NULL) == NOSTR_EVENT_VALIDATION_SIGNATURE_INVALID);
+    fx.bad_sig_json = nostr_event_serialize(ev);
+    nostr_event_free(ev);
+    ev = nostr_event_new();
+    CHECK(ev && nostr_event_deserialize(ev, fx.event_json) == 0);
+    nostr_event_set_content(ev, "modified without updating id");
+    CHECK(nostr_event_validate(ev, NULL) == NOSTR_EVENT_VALIDATION_CANONICAL_ID_MISMATCH);
+    fx.bad_content_json = nostr_event_serialize(ev);
+    CHECK(fx.bad_sig_json && fx.bad_content_json);
+    nostr_event_free(ev);
+
+    fixture_start(REQ_SAME_ID, true);
+    char second[sizeof(fx.url) + sizeof("/second")];
+    snprintf(second, sizeof(second), "%s/second", fx.url);
+    const char *urls[] = {fx.url, second};
+    NostrSimplePool *pool = nostr_simple_pool_new();
+    CHECK(pool);
+    HandleObs unique = {0}, every = {0};
+    NostrPoolSubscription *unique_handle = open_handle_urls(pool, &unique, true, urls);
+    NostrPoolSubscription *every_handle = open_handle_urls(pool, &every, false, urls);
+    nostr_simple_pool_start(pool);
+    /* Each relay's EOSE fences both forged copies and the valid EVENT. */
+    WAIT_FOR(unique.eoses == 2 && every.eoses == 2);
+    CHECK(atomic_load(&fx.connections) == 2 && atomic_load(&fx.reqs) == 4);
+    CHECK(unique.events == 1 && every.events == 2);
+    nostr_pool_subscription_free(unique_handle);
+    nostr_pool_subscription_free(every_handle);
+    nostr_simple_pool_stop(pool);
+    nostr_simple_pool_free(pool);
+    fixture_stop();
+    free(fx.bad_sig_json);
+    free(fx.bad_content_json);
+}
+
 typedef struct {
     NostrSimplePool *pool;
     NostrPoolRelaySnapshot *items;
@@ -1648,6 +1698,7 @@ int main(int argc, char **argv) {
         { "pool-refused", test_pool_refused }, { "pool-handrolled", test_pool_handrolled }, { "pool-reconnect", test_pool_reconnect },
         { "handle-reconnect-filters", test_handle_reconnect_filters },
         { "handle-auth-filters", test_handle_auth_filters },
+        { "handle-wire-dedup", test_handle_wire_dedup },
         { "handles", test_handles }, { "handle-self-close", test_handle_self_close }, { "handle-held-close", test_handle_held_close },
         { "handle-close-race", test_handle_close_race },
         { "handle-backoff-snapshot", test_handle_backoff_snapshot },

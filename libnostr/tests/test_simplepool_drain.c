@@ -17,10 +17,17 @@
 static NostrOrderedKind test_next(NostrSubscription *sub, NostrOrderedDelivery *out);
 static bool test_fire(NostrSubscription *sub, Error **err);
 static GoSelectResult test_select_timeout(GoSelectCase *cases, size_t count, uint64_t timeout);
+static _Thread_local unsigned collector_id_computations;
+static char *count_collector_id(NostrEvent *event) {
+    collector_id_computations++;
+    return nostr_event_get_id(event);
+}
+#define nostr_event_get_id count_collector_id
 #define nostr_subscription_next_ordered test_next
 #define nostr_subscription_fire test_fire
 #define go_select_timeout test_select_timeout
 #include "../src/simplepool.c"
+#undef nostr_event_get_id
 #undef go_select_timeout
 #undef nostr_subscription_fire
 #undef nostr_subscription_next_ordered
@@ -42,7 +49,7 @@ typedef struct {
 } ProducerBarrier;
 static ProducerBarrier barrier;
 
-static void enqueue_event(NostrSubscription *sub, int sequence) {
+static NostrEvent *make_event(int sequence) {
     NostrEvent *ev = nostr_event_new();
     assert(ev);
     nostr_event_set_created_at(ev, sequence);
@@ -53,7 +60,11 @@ static void enqueue_event(NostrSubscription *sub, int sequence) {
     nostr_event_set_content(ev, content);
     ev->id = nostr_event_get_id(ev);
     assert(ev->id);
-    nostr_subscription_dispatch_event(sub, ev); /* native ownership transfer */
+    return ev;
+}
+
+static void enqueue_event(NostrSubscription *sub, int sequence) {
+    nostr_subscription_dispatch_event(sub, make_event(sequence));
 }
 
 static void enqueue_boundary(NostrSubscription *sub, const char *state) {
@@ -537,6 +548,39 @@ static void test_public_channels(void) {
     go_context_unref(ctx);
 }
 
+static void test_collector_ids(void) {
+    Observations o;
+    NostrSubscription *sub = setup(&o, 2, "EOSE");
+    o.pool->dedup_unique = true; /* unowned subscription: pool-wide policy */
+    NostrEvent *wire = make_event(1);
+    assert(nostr_event_sign(wire,
+        "0000000000000000000000000000000000000000000000000000000000000001") == 0);
+    assert(nostr_event_validate(wire, NULL) == NOSTR_EVENT_VALIDATION_OK);
+    char *wire_id = strdup(wire->id);
+    assert(wire_id);
+    assert(!nostr_subscription_dispatch_wire_event(sub, wire, NULL, NULL));
+
+    /* The claimed ID collides with the wire event, but the canonical ID does
+     * not. Only the second injection (identical canonical content) dedupes. */
+    for (int i = 0; i < 2; i++) {
+        NostrEvent *injected = make_event(2);
+        free(injected->id);
+        injected->id = strdup(wire_id);
+        assert(injected->id);
+        nostr_subscription_dispatch_event(sub, injected);
+    }
+    free(wire_id);
+    collector_id_computations = 0;
+    drain(&o);
+    assert(o.events == 2 && collector_id_computations == 2);
+
+    o.pool->dedup_unique = false;
+    enqueue_event(sub, 3);
+    drain(&o);
+    assert(o.events == 3 && collector_id_computations == 2);
+    teardown(&o);
+}
+
 static void test_query(int selection) {
     Observations o;
     int expected = selection == 0 || selection == 3 ? 1 : 0;
@@ -573,6 +617,7 @@ int main(int argc, char **argv) {
     else if (strcmp(argv[1], "cancel-backlog") == 0) test_cancel_backlog();
     else if (strcmp(argv[1], "retained-notify") == 0) test_retained_notify();
     else if (strcmp(argv[1], "public-channels") == 0) test_public_channels();
+    else if (strcmp(argv[1], "collector-ids") == 0) test_collector_ids();
     else if (strcmp(argv[1], "query-event") == 0) test_query(0);
     else if (strcmp(argv[1], "query-eose") == 0) test_query(1);
     else if (strcmp(argv[1], "query-closed") == 0) test_query(2);

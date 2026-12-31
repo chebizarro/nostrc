@@ -204,6 +204,7 @@ NostrSubscription *nostr_subscription_new(NostrRelay *relay, NostrFilters *filte
      * channel. Initialize the entire state before publishing to the watcher. */
     sub->priv->ordered_notify = NULL;
     sub->priv->ordered_drained = NULL;
+    sub->priv->ordered_verified = NULL;
     sub->priv->ordered_waiting_for_drain = false;
     sub->priv->ordered_enqueued = 0;
     sub->priv->ordered_consumed = 0;
@@ -361,6 +362,7 @@ static void subscription_destroy(NostrSubscription *sub) {
     }
     free(sub->priv->id);
     free(sub->priv->seen_events);
+    free(sub->priv->ordered_verified);
     if (sub->priv->ordered_notify) go_channel_unref(sub->priv->ordered_notify);
     if (sub->priv->ordered_drained) go_channel_unref(sub->priv->ordered_drained);
     go_wait_group_destroy(&sub->priv->wg);
@@ -495,12 +497,9 @@ uint64_t nostr_subscription_get_queue_overflows(const NostrSubscription *sub) {
     return count;
 }
 
-bool nostr_subscription_dispatch_event(NostrSubscription *sub, NostrEvent *event) {
-    return nostr_subscription_dispatch_wire_event(sub, event, NULL, NULL);
-}
-
-bool nostr_subscription_dispatch_wire_event(NostrSubscription *sub, NostrEvent *event,
-                                             NostrConnection *conn, GoContext *relay_ctx) {
+static bool subscription_dispatch_event(NostrSubscription *sub, NostrEvent *event,
+                                        NostrConnection *conn, GoContext *relay_ctx,
+                                        bool verified_wire) {
     if (!sub || !event)
         return false;
 
@@ -605,6 +604,10 @@ retry_enqueue:
             atomic_fetch_add(&m->events_enqueued, 1);
             atomic_store(&m->last_enqueue_time_us, now_us);
             if (sub->priv->ordered_notify) {
+                if (sub->priv->ordered_verified) {
+                    size_t slot = sub->priv->ordered_enqueued % sub->events->capacity;
+                    sub->priv->ordered_verified[slot] = verified_wire ? event : NULL;
+                }
                 sub->priv->ordered_enqueued++;
                 ordered_wake_locked(sub);
             }
@@ -670,6 +673,15 @@ done:
 }
 
 
+bool nostr_subscription_dispatch_event(NostrSubscription *sub, NostrEvent *event) {
+    return subscription_dispatch_event(sub, event, NULL, NULL, false);
+}
+
+bool nostr_subscription_dispatch_wire_event(NostrSubscription *sub, NostrEvent *event,
+                                             NostrConnection *conn, GoContext *relay_ctx) {
+    return subscription_dispatch_event(sub, event, conn, relay_ctx, true);
+}
+
 void nostr_subscription_preserve_filters_on_recovery(NostrSubscription *sub) {
     nsync_mu_lock(&sub->priv->sub_mutex);
     sub->priv->preserve_filters_on_recovery = true;
@@ -711,11 +723,16 @@ static void ordered_wake_locked(NostrSubscription *sub) {
 }
 
 bool nostr_subscription_enable_ordered(NostrSubscription *sub, GoChannel *notify) {
-    if (!sub || !sub->priv || !notify) return false;
+    if (!sub || !sub->priv || !sub->events || !notify) return false;
     nsync_mu_lock(&sub->priv->sub_mutex);
     bool valid = !sub->priv->ordered_notify && !atomic_load(&sub->priv->live) &&
                  atomic_load(&sub->priv->metrics.events_enqueued) == 0;
     if (valid) {
+        /* The private ordered consumer shares sub_mutex with dispatch. Keep
+         * provenance alongside its FIFO positions without changing channel
+         * payloads. On allocation failure the collector computes IDs as before. */
+        sub->priv->ordered_verified = calloc(sub->events->capacity,
+                                              sizeof(*sub->priv->ordered_verified));
         go_channel_ref(notify);
         sub->priv->ordered_notify = notify;
         sub->priv->ordered_generation = 1;
@@ -751,6 +768,11 @@ NostrOrderedKind nostr_subscription_next_ordered(NostrSubscription *sub,
     } else {
         void *event = NULL;
         if (go_channel_try_receive(sub->events, &event) == 0 && event) {
+            if (p->ordered_verified) {
+                size_t slot = p->ordered_consumed % sub->events->capacity;
+                out->verified_wire = p->ordered_verified[slot] == event;
+                p->ordered_verified[slot] = NULL;
+            }
             p->ordered_consumed++;
             if (p->ordered_waiting_for_drain &&
                 go_channel_get_depth(sub->events) <= sub->events->capacity / 2)

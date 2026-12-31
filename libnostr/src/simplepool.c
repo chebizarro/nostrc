@@ -1586,11 +1586,15 @@ static void pool_collect_event(NostrSimplePool *pool, NostrSubscription *sub,
                                 const NostrOrderedDelivery *delivery,
                                 PoolIncomingEvent **batch, size_t *len, size_t *cap) {
     NostrEvent *ev = delivery->event;
-    char *eid = nostr_event_get_id(ev);
+    char *computed_id = NULL;
     pthread_mutex_lock(&pool->pool_mutex);
     NostrPoolSubscription *h = pool_sub_owner(pool, sub);
+    const char *eid = NULL;
+    if (h ? h->unique : pool->dedup_unique) {
+        eid = delivery->verified_wire ? ev->id : (computed_id = nostr_event_get_id(ev));
+    }
     int seen = 0;
-    if (h && h->unique && eid) {
+    if (h && eid) {
         seen = go_hash_map_get_string(h->seen, eid) != NULL;
         if (!seen) {
             char *copy = strdup(eid);
@@ -1602,11 +1606,11 @@ static void pool_collect_event(NostrSimplePool *pool, NostrSubscription *sub,
                 go_hash_map_insert_str(h->seen, copy, (void *)(uintptr_t)1);
             }
         }
-    } else if (!h) seen = pool_seen(pool, eid);
+    } else if (!h && eid) seen = pool_seen(pool, eid);
     bool has_middleware = h ? (!h->closed && h->event) :
         (pool->event_middleware_ex || pool->event_middleware || pool->batch_middleware);
     pthread_mutex_unlock(&pool->pool_mutex);
-    free(eid);
+    free(computed_id);
     if (!seen && has_middleware && batch_add(batch, len, cap, ev, nostr_subscription_get_relay(sub), sub, delivery, h))
         return;
     nostr_event_free(ev);

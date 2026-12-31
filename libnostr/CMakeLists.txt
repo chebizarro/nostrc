@@ -448,7 +448,7 @@ if(LIBNOSTR_BUILD_TESTS)
       batch stop-selected query-event query-eose query-closed query-event-eose live-eose
       wire-eose-queued wire-eose-mid-drain wire-eose-backlog-queued wire-eose-backlog-mid-drain
       wire-closed-mid-drain mixed-fences closed-refire refire-queued refire-inflight
-      cancel-backlog retained-notify public-channels queue-full)
+      cancel-backlog retained-notify public-channels queue-full collector-ids)
     add_test(NAME libnostr_simplepool_drain_${_case} COMMAND test_simplepool_drain ${_case})
     set_tests_properties(libnostr_simplepool_drain_${_case} PROPERTIES TIMEOUT 30)
     if(COMMAND nostrc_describe_test)
@@ -479,7 +479,7 @@ if(LIBNOSTR_BUILD_TESTS)
       pool-handrolled pool-reconnect pool-blocked pool-backoff handles handle-held-close
       handle-close-race handle-self-close handle-backoff-snapshot publish-cancel publish-cancel-race
       reconnect-policy-bounds reconnect-policy-wake reconnect-policy-pool-wake
-      handle-reconnect-filters handle-auth-filters)
+      handle-reconnect-filters handle-auth-filters handle-wire-dedup)
     add_test(NAME libnostr_relay_auth_${_case} COMMAND test_relay_auth ${_case})
     set_tests_properties(libnostr_relay_auth_${_case} PROPERTIES TIMEOUT 60 LABELS "libnostr;pool;auth")
     if(COMMAND nostrc_describe_test)

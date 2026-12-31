@@ -111,6 +111,7 @@ typedef struct _SubscriptionPrivate {
      * no pool pointer and may safely outlive the pool while a sub is retained. */
     GoChannel *ordered_notify;
     GoChannel *ordered_drained; /* coalesced low-water notification, lazy */
+    NostrEvent **ordered_verified; /* non-owning markers, indexed by queue position */
     bool ordered_waiting_for_drain;
     uint64_t ordered_enqueued;
     uint64_t ordered_consumed;
@@ -153,6 +154,7 @@ void *nostr_subscription_start(void *arg);
 /* Consumes event; true means a full delivery queue broke continuity. */
 bool nostr_subscription_dispatch_event(struct NostrSubscription *sub, NostrEvent *event);
 struct _NostrConnection;
+/* As above, but only for EVENTs that passed full wire validation. */
 bool nostr_subscription_dispatch_wire_event(struct NostrSubscription *sub, NostrEvent *event,
                                              struct _NostrConnection *conn, GoContext *relay_ctx);
 void nostr_subscription_invalidate_eose(struct NostrSubscription *sub);
@@ -166,6 +168,7 @@ typedef enum {
 } NostrOrderedKind;
 typedef struct {
     NostrEvent *event; /* transferred on EVENT */
+    bool verified_wire; /* event->id is canonical for this delivery */
     char *reason;     /* transferred on CLOSED */
     uint64_t generation;
     int64_t live_since; /* producer EOSE time, zero for history/retired frames */
