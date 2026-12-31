@@ -9,6 +9,10 @@ add_dependencies(fipsd_tests fipsd_ustack_test fipsd_ustack_assembly_test)
 add_test(NAME FipsdUstackTest COMMAND fipsd_ustack_test)
 add_test(NAME FipsdUstackLoopbackTcpTest COMMAND fipsd_ustack_test tcp)
 add_test(NAME FipsdUstackAssemblyTest COMMAND fipsd_ustack_assembly_test)
+add_test(NAME FipsdUstackNoDelayTest COMMAND fipsd_ustack_test nodelay)
+set_tests_properties(FipsdUstackNoDelayTest PROPERTIES TIMEOUT 30
+  LABELS "fips;ipv6;node;ustack" ENVIRONMENT "FIPSD_WORKERS=2")
+nostrc_describe_test(FipsdUstackNoDelayTest OWNER fipsd TARGETS fipsd_ustack_test)
 set_tests_properties(FipsdUstackTest FipsdUstackLoopbackTcpTest FipsdUstackAssemblyTest PROPERTIES TIMEOUT 300
   LABELS "fips;ipv6;node;ustack" ENVIRONMENT "FIPSD_WORKERS=2")
 # Stop ordering and close races (nostrc-n64iq.5): one scenario per process.

@@ -23,7 +23,7 @@
 #define _POSIX_C_SOURCE 200809L
 #define _DARWIN_C_SOURCE 1
 #include "ustack_harness.h"
-#include "ustack/internal.h"   /* ustack_stream_force_loopback */
+#include "ustack/internal.h"   /* ustack_stream_force_loopback, ustack_test_drop_out */
 #include <pthread.h>
 #include <time.h>
 
@@ -120,6 +120,84 @@ static void *write_until_error(void *arg)
     }
 }
 
+static _Atomic(const fips_ipv6_address *) ack_receiver;
+static _Atomic int64_t small_sent_us;   /* 0: not sent yet, -1: retransmission came first */
+
+static int64_t monotonic_us(void)
+{
+    struct timespec t;
+    CHECK(clock_gettime(CLOCK_MONOTONIC, &t) == 0);
+    return (int64_t)t.tv_sec * 1000000 + t.tv_nsec / 1000;
+}
+
+static bool withhold_acks(void *arg, uint8_t *p, size_t len, bool retransmission)
+{
+    (void)arg;
+    const fips_ipv6_address *receiver = atomic_load(&ack_receiver);
+    if (!receiver || len < 60 || p[6] != 6) return false;
+    /* There is just one established flow; the receiver isn't writing. */
+    if (!memcmp(p + 8, receiver->bytes, 16)) return true;
+    size_t header = 40u + (size_t)(p[52] >> 4) * 4u;
+    if (atomic_load(&small_sent_us) == 0) {
+        if (retransmission) atomic_store(&small_sent_us, -1);
+        else if (len == header + 1 && p[header] == '!') atomic_store(&small_sent_us, monotonic_us());
+    }
+    return false;
+}
+
+static void check_small_write(world *w, bool passive)
+{
+    fipsd_ustack_listener *l = fipsd_ustack_listen(w->st, &w->b.our, 0); CHECK(l);
+    gof_socket_t c = fipsd_ustack_connect(w->st, &w->a.our, &w->b.our,
+                                          fipsd_ustack_listener_port(l), WAIT_MS);
+    CHECK(c != GOF_INVALID_SOCKET);
+    gof_socket_t s = fipsd_ustack_accept(l, NULL, WAIT_MS); CHECK(s != GOF_INVALID_SOCKET);
+    bound(c); bound(s);
+    gof_socket_t tx = passive ? s : c, rx = passive ? c : s;
+    atomic_store(&small_sent_us, 0);
+    atomic_store(&ack_receiver, passive ? &w->a.our : &w->b.our);
+    uint8_t first[1100], received[sizeof first];
+    memset(first, 'b', sizeof first);
+    CHECK(write_all(tx, first, sizeof first) == 0);
+    for (size_t got = 0; got < sizeof received;) {
+        ssize_t n = app_recv(rx, received + got, sizeof received - got);
+        if (n < 0 && app_errno() == EINTR) continue;
+        CHECK(n > 0);
+        got += (size_t)n;
+    }
+    CHECK(!memcmp(first, received, sizeof first));
+    /* The first write is on the wire, but its ACK cannot reach the sender.
+     * Don't close or shut down tx to flush the second write. */
+    uint64_t out_full = fipsd_ustack_counters_read(w->st).out_full;
+    int64_t start = monotonic_us();
+    CHECK(write_all(tx, (const uint8_t *)"!", 1) == 0);
+    /* Socket readiness is only a bounded delivery check. Timing is measured
+     * at the ustack output, independent of when the reader is scheduled. */
+    enum { FAST_TICK_US = 250000, DELIVERY_WAIT_MS = 1000 };
+#if defined(_WIN32)
+    WSAPOLLFD readable = {.fd = (SOCKET)rx, .events = POLLRDNORM};
+    int ready = WSAPoll(&readable, 1, DELIVERY_WAIT_MS);
+#else
+    struct pollfd readable = {.fd = rx, .events = POLLIN};
+    int ready;
+    do { ready = poll(&readable, 1, DELIVERY_WAIT_MS); } while (ready < 0 && errno == EINTR);
+#endif
+    uint8_t small = 0;
+    ssize_t n = ready > 0 ? app_recv(rx, &small, 1) : 0;
+    int64_t sent = atomic_load(&small_sent_us);
+    fprintf(stderr, "%s: small write with ACKs withheld: poll=%d recv=%zd, %s (%.3f ms)\n",
+            passive ? "accept" : "connect", ready, n,
+            sent < 0 ? "retransmission first" : sent == 0 ? "no wire output" : "wire output",
+            sent > 0 ? (double)(sent - start) / 1000.0 : 0.0);
+    CHECK(n == 1 && small == '!');
+    CHECK(sent >= start && sent - start < FAST_TICK_US);   /* TCP_FAST_INTERVAL */
+    CHECK(fipsd_ustack_counters_read(w->st).out_full == out_full);
+    atomic_store(&ack_receiver, NULL);
+    CHECK(app_close(c) == 0 && app_close(s) == 0);
+    fipsd_ustack_listener_close(l);
+    CHECK(fipsd_ustack_quiesce(w->st, WAIT_MS) == 0);
+}
+
 int main(int argc, char **argv)
 {
     app_watch_sigpipe();
@@ -133,7 +211,18 @@ int main(int argc, char **argv)
     /* Before start: nothing runs the stack. */
     fips_ipv6_address nowhere = {{0xfd}};
     errno = 0; CHECK(fipsd_ustack_connect(st, NULL, &nowhere, 1, WAIT_MS) == GOF_INVALID_SOCKET && errno == ENETDOWN);
+    bool nodelay = argc > 1 && !strcmp(argv[1], "nodelay");
+    if (nodelay) ustack_test_drop_out(withhold_acks, NULL);
     world_up(&w);
+    if (nodelay) {
+        check_small_write(&w, false);
+        check_small_write(&w, true);
+        CHECK(app_sigpipes == 0);
+        fipsd_runtime_shutdown(w.rt); CHECK(fipsd_runtime_run(w.rt) == FIPSD_RUN_OK);
+        world_destroy(&w);
+        ustack_test_drop_out(NULL, NULL);
+        return 0;
+    }
     errno = 0; CHECK(fipsd_ustack_attach(st, pa->pipe) == -1 && errno == EALREADY);
     tn a = *pa, b = *pb;   /* addresses and pipes, read-only from here */
 

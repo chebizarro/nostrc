@@ -175,6 +175,9 @@ static ustack_conn *conn_new(fipsd_ustack *st, struct tcp_pcb *pcb)
     USTACK_COUNT(st, streams);
     for (unsigned i = 0; i < USTACK_CREDITS; ++i) (void)go_channel_try_send(c->credits, c);
     c->pcb = pcb;
+    /* Interactive writes must not wait for the ACK of an earlier write.
+     * This is the wire PCB, not the local descriptor passed to the app. */
+    tcp_nagle_disable(pcb);
     rec_attach(pcb, r);   /* the PCB's from now: lwIP frees it with the PCB */
     tcp_arg(pcb, c); tcp_recv(pcb, on_recv); tcp_sent(pcb, on_sent); tcp_err(pcb, on_err);
     c->next = st->conns;

@@ -23,7 +23,7 @@
 # dependencies at build time.
 include_guard(GLOBAL)
 
-declare_component_version(fipsnode 0 2 0)
+declare_component_version(fipsnode 0 2 1)
 set(fipsnode_SOVERSION 0)
 set(FIPSNODE_EXPORTS
   fips_node_abi_version fips_node_version
