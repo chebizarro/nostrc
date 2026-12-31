@@ -14,12 +14,49 @@
  * all, an accept paired with whichever connection came first and a stalled
  * stream's time went to another reader), and its own pattern, which the
  * reader checks; streams also prints the fastest and slowest stream. An
- * unmeasured stream each way first brings the sessions up. */
+ * unmeasured stream each way first brings the sessions up. On POSIX, CPU and
+ * allocation deltas cover each run through quiesce; RSS is the process
+ * high-water mark at that point, not a resettable per-run peak. */
 #define _POSIX_C_SOURCE 200809L
 #define _DARWIN_C_SOURCE 1
 #include "ustack_harness.h"
 #include <pthread.h>
 #include <time.h>
+#ifndef _WIN32
+#include <sys/resource.h>
+#endif
+#ifdef FIPSD_USTACK_PERF_COUNT_ALLOC
+#include <stdatomic.h>
+
+static _Atomic uint64_t bridge_allocs, lwip_allocs;
+
+void *perf_bridge_malloc(size_t size);
+void *perf_bridge_calloc(size_t count, size_t size);
+void *perf_lwip_malloc(size_t size);
+
+static void *count_alloc(void *p, _Atomic uint64_t *counter)
+{
+    if (p) atomic_fetch_add_explicit(counter, 1, memory_order_relaxed);
+    return p;
+}
+
+void *perf_bridge_malloc(size_t size) { return count_alloc(malloc(size), &bridge_allocs); }
+void *perf_bridge_calloc(size_t count, size_t size) { return count_alloc(calloc(count, size), &bridge_allocs); }
+void *perf_lwip_malloc(size_t size) { return count_alloc(malloc(size), &lwip_allocs); }
+#endif
+
+#ifndef _WIN32
+static double timeval_s(struct timeval t) { return (double)t.tv_sec + (double)t.tv_usec / 1e6; }
+static double cpu_s(struct rusage r) { return timeval_s(r.ru_utime) + timeval_s(r.ru_stime); }
+static double rss_mib(struct rusage r)
+{
+#ifdef __APPLE__
+    return (double)r.ru_maxrss / (1024 * 1024); /* bytes */
+#else
+    return (double)r.ru_maxrss / 1024; /* KiB on Linux */
+#endif
+}
+#endif
 
 #define MAXSTREAMS 16u
 #define MAXRUNS 64u
@@ -82,6 +119,10 @@ int main(int argc, char **argv)
     const char *mode = argc > 1 ? argv[1] : "oneway";
     size_t mib = argc > 2 ? (size_t)strtoul(argv[2], NULL, 10) : 32;
     unsigned runs = argc > 3 ? (unsigned)strtoul(argv[3], NULL, 10) : 5;
+    if (!runs || !mib || mib > (SIZE_MAX >> 20)) {
+        fprintf(stderr, "MiB and runs must be positive and MiB must fit in size_t bytes\n");
+        return EXIT_FAILURE;
+    }
     if (runs > MAXRUNS) runs = MAXRUNS;
     bool both = !strcmp(mode, "both"), many = !strcmp(mode, "streams");
     /* Experiments: FIPSD_PERF_PIPE_DEPTH, _HOST_QUEUE, _NOTICES, _COMMANDS. */
@@ -106,11 +147,25 @@ int main(int argc, char **argv)
     }
     CHECK(fipsd_ustack_quiesce(w.st, WAIT_MS) == 0);
     double mbps[MAXRUNS], rex[MAXRUNS], full[MAXRUNS], refused[MAXRUNS], parked[MAXRUNS], lost[MAXRUNS];
+#ifndef _WIN32
+    double cpu[MAXRUNS], cpu_per_mib[MAXRUNS], rss[MAXRUNS];
+#endif
+#ifdef FIPSD_USTACK_PERF_COUNT_ALLOC
+    double bridge_per_mib[MAXRUNS], lwip_per_mib[MAXRUNS];
+#endif
     for (unsigned r = 0; r < runs; ++r) {
         fipsd_ustack_counters k0 = fipsd_ustack_counters_read(w.st);
         fipsd_ipv6_shim_counters sa0 = fipsd_ipv6_shim_counters_read(w.a.shim), sb0 = fipsd_ipv6_shim_counters_read(w.b.shim);
         flow f[MAXSTREAMS]; pthread_t t[MAXSTREAMS];
         size_t each = (mib << 20) / (many ? MAXSTREAMS : 1);
+#ifdef FIPSD_USTACK_PERF_COUNT_ALLOC
+        uint64_t bridge0 = atomic_load_explicit(&bridge_allocs, memory_order_relaxed);
+        uint64_t lwip0 = atomic_load_explicit(&lwip_allocs, memory_order_relaxed);
+#endif
+#ifndef _WIN32
+        struct rusage r0, r1;
+        CHECK(getrusage(RUSAGE_SELF, &r0) == 0);
+#endif
         double t0 = now_s();
         for (unsigned i = 0; i < nf; ++i) {
             bool back = both && i == 1;
@@ -126,6 +181,17 @@ int main(int argc, char **argv)
         /* Counters once every FIN is acknowledged: segments still crossing at
          * the last end of stream are not losses. */
         CHECK(fipsd_ustack_quiesce(w.st, WAIT_MS) == 0);
+#ifndef _WIN32
+        CHECK(getrusage(RUSAGE_SELF, &r1) == 0);
+        double payload_mib = (double)each * nf / (1024 * 1024);
+        cpu[r] = cpu_s(r1) - cpu_s(r0);
+        cpu_per_mib[r] = cpu[r] / payload_mib;
+        rss[r] = rss_mib(r1);
+#endif
+#ifdef FIPSD_USTACK_PERF_COUNT_ALLOC
+        bridge_per_mib[r] = (double)(atomic_load_explicit(&bridge_allocs, memory_order_relaxed) - bridge0) / payload_mib;
+        lwip_per_mib[r] = (double)(atomic_load_explicit(&lwip_allocs, memory_order_relaxed) - lwip0) / payload_mib;
+#endif
         fipsd_ustack_counters k1 = fipsd_ustack_counters_read(w.st);
         fipsd_ipv6_shim_counters sa1 = fipsd_ipv6_shim_counters_read(w.a.shim), sb1 = fipsd_ipv6_shim_counters_read(w.b.shim);
         double total = (double)each * nf * 8.0;
@@ -143,13 +209,28 @@ int main(int argc, char **argv)
                r + 1, mode, mib, mbps[r], end - t0, rex[r], full[r], parked[r], refused[r], lost[r],
                (unsigned long long)(k1.frames_out - k0.frames_out));
         if (nf > 1) printf(", streams done %.2f-%.2f s", first - t0, end - t0);
+#ifndef _WIN32
+        printf(", CPU %.4f s, CPU s/MiB %.6f, peak RSS %.2f MiB", cpu[r], cpu_per_mib[r], rss[r]);
+#endif
+#ifdef FIPSD_USTACK_PERF_COUNT_ALLOC
+        printf(", bridge allocs/MiB %.2f, lwIP allocs/MiB %.2f", bridge_per_mib[r], lwip_per_mib[r]);
+#endif
         printf("\n");
         fflush(stdout);
     }
     printf("median: %.1f Mbit/s, retransmits %.0f, out_full %.0f, shim send_parked %.0f, send_refused %.0f, "
-           "lost between shims %.0f (%u runs)\n",
+           "lost between shims %.0f (%u runs)",
            median(mbps, runs), median(rex, runs), median(full, runs), median(parked, runs), median(refused, runs),
            median(lost, runs), runs);
+#ifndef _WIN32
+    printf(", CPU %.4f s, CPU s/MiB %.6f, peak RSS %.2f MiB",
+           median(cpu, runs), median(cpu_per_mib, runs), median(rss, runs));
+#endif
+#ifdef FIPSD_USTACK_PERF_COUNT_ALLOC
+    printf(", bridge allocs/MiB %.2f, lwIP allocs/MiB %.2f",
+           median(bridge_per_mib, runs), median(lwip_per_mib, runs));
+#endif
+    printf("\n");
     for (unsigned i = 0; i < nf; ++i) fipsd_ustack_listener_close(l[i]);
     fipsd_runtime_shutdown(w.rt); CHECK(fipsd_runtime_run(w.rt) == FIPSD_RUN_OK);
     world_destroy(&w);

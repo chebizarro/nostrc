@@ -4378,3 +4378,212 @@ python3 fipsd/tests/perf_matrix.py --variant kq=w-KQ --variant worker=w-PW --nat
 ```
 
 Scratch builds, `/tmp` outputs and VM directories were removed afterwards.
+
+## Userspace TCP stream bridge copy and allocation cost (nostrc-tbx2a)
+
+Measured 2026-12-31 on production sources at `5a0093ce6525`, with the
+benchmark-only instrumentation from this change. The stock 64×MSS windows
+and `LWIP_TCP_SACK_OUT=1` were enabled. Both endpoints run in one process,
+with the harness's default queues, two workers and in-process mesh loopback;
+this is not a NIC, two-daemon, or metadesk session measurement. The harness
+checks the transferred payload and quiesces at the end of each run.
+
+Hosts: Apple M4 Max arm64, macOS 27.0.1 (26A434), Apple Clang 21.0.0,
+OpenSSL 4.1.0 and libsodium 1.0.22; shared Ubuntu 24.04.5 aarch64 VM
+(`192.168.64.3`, 10 vCPUs, kernel `7.0.0-44-generic`), GCC 13.3.0,
+OpenSSL 3.0.13, libsodium 1.0.18 and perf 7.0.14. These are observations
+under shared-host scheduling, not best-run or release throughput claims.
+
+### Build and interleave
+
+From the task worktree, rsync the source (excluding `/.git`, `/build` and
+`/.beads`) into `~/tbx2a-5a0093ce` on the VM. Configure and build in each
+source root; on Linux also pass `-DFIPSD_GIT_REV=5a0093ce6525cb0b64c7e2334646de5876ffd5ec`
+and wrap the configure/build in `flock -w 240 /tmp/w26-build.lock`:
+
+```sh
+cmake -S . -B build/tbx2a-release -G Ninja \
+  -DCMAKE_BUILD_TYPE=Release '-DCMAKE_C_FLAGS_RELEASE=-O3 -DNDEBUG -g -fno-omit-frame-pointer' \
+  -DBUILD_TESTING=ON -DBUILD_FIPS=ON -DBUILD_APPS=OFF -DBUILD_RELAYD=OFF \
+  -DBUILD_LIBHANAMI=OFF -DBUILD_LIBMARMOT=OFF -DBUILD_MARMOT_GOBJECT=OFF \
+  -DBUILD_NOSTR_GOBJECT=OFF -DBUILD_NOSTR_GTK=OFF -DSIGNET_ENABLE=OFF \
+  -DWITH_NOSTRDB=OFF -DLIBNOSTR_WITH_NOSTRDB=OFF
+cmake --build build/tbx2a-release -j4 --target fipsd_ustack_perf
+```
+
+Run this block under `lockf -t 240 /tmp/w26-mac-perf.lock` on macOS or
+`flock -w 240 /tmp/w26-perf.lock` on the VM:
+
+```sh
+exe=./build/tbx2a-release/fipsd/tests/fipsd_ustack_perf
+date -u; uptime
+for modes in 'oneway both streams' 'both streams oneway' 'streams oneway both' 'oneway both streams' 'both streams oneway'; do
+    for mode in $modes; do "$exe" "$mode" 128 1; done
+done
+uptime; date -u
+```
+
+Five independent processes per mode, with listener setup and warm-up outside
+the CPU/allocations window. CPU is `RUSAGE_SELF` user + system through
+quiesce (not just the application receive interval used for throughput).
+RSS is the process lifetime high-water mark observed at quiesce, including
+startup, not retained stream storage. The denominator is 128 delivered MiB
+for `oneway` and `streams` (16 flows), and 256 MiB for `both`. `bridge` counts
+successful `malloc`/`calloc` calls in the two bridge translation units,
+including setup messages. `lwIP` counts successful libc-backed allocations
+in lwIP's `mem.c`, including pbufs, `tcp_seg` and other lwIP objects. Neither
+count is process-wide. The replacement objects and their relaxed atomic
+counters are linked only into this on-demand benchmark.
+
+### Transfer medians (five runs per cell)
+
+| Host | Mode | Mbit/s (min–max) | CPU s | CPU s/MiB | Peak RSS MiB | Bridge allocs/MiB | lwIP allocs/MiB | Retransmits |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| macOS | oneway | 273.6 (251.1–358.0) | 6.9944 | 0.054644 | 137.52 | 1045.54 | 3670.13 | 0 |
+| macOS | both | 308.8 (222.1–397.1) | 12.2118 | 0.047702 | 138.45 | 1049.48 | 3748.99 | 0 |
+| macOS | streams | 231.8 (204.6–266.1) | 7.6497 | 0.059763 | 146.70 | 1047.97 | 3675.47 | 0 |
+| Linux VM | oneway | 90.3 (88.8–116.0) | 13.1018 | 0.102358 | 129.10 | 981.55 | 3670.62 | 0 |
+| Linux VM | both | 118.3 (79.2–128.2) | 20.4955 | 0.080060 | 130.09 | 985.84 | 3749.50 | 0 |
+| Linux VM | streams | 78.1 (69.5–100.8) | 14.9564 | 0.116847 | 140.22 | 987.62 | 3695.93 | 0 |
+
+VM load averages (1/5/15 min) were `0.54/0.14/0.05` before and
+`1.50/0.96/0.42` after the 15 runs. Mac load was `6.61/7.04/8.32` before
+and `15.98/9.43/9.04` after; the host series overlapped in clock time. No
+run reported retransmits, shim refusals, or loss between shims. Throughput
+varied substantially; these runs are not a comparison to an earlier build.
+
+### Linux CPU attribution
+
+Reconfigure with the same Release flags plus
+`-DFIPSD_USTACK_PERF_COUNT_ALLOC=OFF` and rebuild the same target under the
+VM build lock. The first counter-free `perf record` pass used one 512 MiB run
+per mode, with user and kernel CPU-clock samples. Under the VM performance
+lock:
+
+```sh
+uptime
+for mode in oneway streams; do
+    sudo -n perf record -g --call-graph dwarf,4096 -e cpu-clock -F 997 -o "$mode.data" -- \
+        ./build/tbx2a-release/fipsd/tests/fipsd_ustack_perf "$mode" 512 1
+done
+uptime
+```
+
+The DWARF pass collected 39,112/42,849 samples (`oneway`/`streams`), but
+about 20% lacked printed call chains and most allocator samples lacked an
+attributable caller. It confirmed the leaf hotspots, not their ownership.
+For site attribution, repeat under the same lock on the same binary with
+frame-pointer call chains (9,529/10,000 samples):
+
+```sh
+uptime
+for mode in oneway streams; do
+    sudo -n perf record -g --call-graph fp,32 -e cpu-clock -F 499 -o "fp-$mode.data" -- \
+        ./build/tbx2a-release/fipsd/tests/fipsd_ustack_perf "$mode" 256 1
+done
+uptime
+```
+
+Outside the lock, decode stacks and the matching sampled IPs (`-G` hides
+call graphs; match by PID/TID, time and period to recover leaf symbols):
+
+```sh
+for prefix in '' fp-; do
+    for mode in oneway streams; do
+        p=$prefix$mode
+        sudo -n perf script -i "$p.data" -F comm,pid,tid,time,period,event,ip,sym,srcline,dso > "$p.stacks"
+        sudo -n perf script -G -i "$p.data" -F comm,pid,tid,time,period,event,ip,sym,dso > "$p.leaves"
+    done
+done
+```
+
+Profiles bracketed by VM load `1.46/0.96/0.42` → `1.46/1.14/0.55` (DWARF)
+and `0.52/0.91/0.52` → `1.14/1.02/0.58` (FP). The FP runs delivered
+89.0/97.4 Mbit/s at 0.092548/0.098610 CPU s/MiB, with zero retransmits.
+The earlier DWARF runs delivered 99.1/88.1 Mbit/s with 0/4 retransmits.
+Raw profiles are not in the repository.
+
+Percentages below are fractions of the **total recorded process CPU-clock
+period** in the FP profiles, not per-function percentages from a children
+view. Profiling includes startup and shutdown. Periods summed to
+19.10/20.04 s vs. transfer-window `getrusage` 23.69/25.24 s; use samples
+for shares, not to replace the CPU totals. Tag copy samples by the
+leaf primitive (userspace `memcpy`/`memmove`, kernel user-copy/iterator
+functions) and the closest payload copy site on the stack. Tag heap samples
+by libc allocator routines and their descendants, then by the closest caller
+outside the allocator. Inline work without a visible copy path and truncated
+ancestry can escape attribution; the site counts are sampled estimates, not
+instrumented exclusive timers.
+
+| CPU sample group (% of process) | oneway | streams |
+|---|---:|---:|
+| All userspace `memcpy` / `memmove` | 5.70 | 5.01 |
+| All libc `malloc` / `free` / `calloc` paths | 4.15 | 4.23 |
+| All kernel user-copy paths (including the application side) | 0.86 | 0.79 |
+| `pump_up`: `MSG_PEEK` kernel copy (`stream.c:309`) | 0.15 | 0.15 |
+| `pump_up`: consuming read kernel copy (`stream.c:314`, return at 315) | 0.08 | 0.04 |
+| `flush` → lwIP `tcp_write` payload copy (`stack.c:339`, `tcp_out.c:619/720`; same samples) | 0.04 | 0.05 |
+| `on_recv` → `pbuf_copy_partial` (`stack.c:374`) | 0.02 | <0.01 (none sampled) |
+| `pump_down`: kernel socket write copy | 0.14 | 0.18 |
+| Bridge allocator callers (including message frees, subset of libc allocator) | 0.21 | 0.17 |
+| **Bridge copies + allocator callers** | **0.64** | **0.59** |
+| lwIP allocator callers (separate from bridge) | 0.26 | 0.41 |
+| Input pbuf fill (`pbuf_take`); output flattening (`stack.c:1232`) | 0.01; none sampled | 0.01; none sampled |
+| Other samples with lwIP / dataplane / crypto ancestry, respectively | 2.68 / 41.11 / 12.57 | 3.41 / 41.35 / 11.56 |
+| Other remaining (runtime, application, kernel or unmatched) | 42.74 | 42.68 |
+
+The first three rows are process-wide context, not additive with the site
+rows. For the remainder, partition the samples after removing named site
+costs, giving priority to crypto (crypto libraries or FIPS crypto functions),
+then lwIP, then dataplane/transport/worker ancestry. This includes downstream
+runtime and kernel work under those paths; it is not exclusive algorithm
+CPU. The bridge total is about 1.1% of the named lwIP/dataplane/crypto
+remainder. The scheduler is far more prominent: `try_to_wake_up` alone was
+18.2%/21.1%. Inclusive time under `pump_down` was 9.0%/9.9%, mostly not
+copying; inclusive `pump_up` was 0.76%/0.75%, `flush` 0.27%/0.37%,
+`tcp_write` 0.24%/0.30%, and `on_recv` 0.19%/0.18%. Even the entire peek
+`recvfrom` path (copy plus non-copy work) was 0.26%/0.28%.
+
+### Metadesk scale and verdict
+
+At 20 Mbit/s of payload, `20e6 / 8 / 2^20 = 2.384 MiB/s`. Multiplying the
+unprofiled Linux medians by the corresponding bridge shares gives
+**0.66/0.69 ms of CPU per delivered MiB**, or **0.16%/0.16% of one core**
+(`oneway`/`streams`) for the two endpoints combined. Charging all lwIP
+allocator work and measured input pbuf fill to the bridge as well raises
+that to **0.22%/0.28% of one core**. Using the counter-free profiled CPU/MiB
+instead gives about 0.14% of one core for the direct bridge in either mode.
+This is a linear projection of saturated Linux runs, not an actual paced
+20 Mbit/s measurement. It does not assign a per-packet cost to the 50 pps
+audio, infer macOS shares, or estimate how CPU splits between endpoints.
+
+**Recommend closing tbx2a without changing buffer ownership.** Direct bridge
+copies and heap work were about 0.6% of the process at full rate; even including
+all observed lwIP allocator work and input pbuf fill brings that to only
+0.9%/1.0%, well below the approximately 5% decision line. That wider total
+already charges socket copies and lwIP work that an ownership change would
+not all eliminate. The measurements do not justify the lifetime complexity
+of retaining TX buffers through ACK or handing RX pbufs across fibers.
+
+### Harness verification
+
+Both Release harness builds completed, and all 30 interleaved transfers
+passed byte validation. The macOS `fipsd_ustack_perf oneway 4 3` smoke also
+exercised the in-process median path. The benchmark allocator symbols were
+present in the counting binary and absent from the ordinary macOS ustack
+and control test binaries. Selected macOS CTest run: 34/34 passed (30 ustack,
+four control; excludes the external Rust control interop). The separate
+`FipsdLwipSymbolPrefixTest` also passed.
+
+```sh
+b=build/tbx2a-release
+cmake --build "$b" -j4 --target fipsd_ustack_test fipsd_ustack_assembly_test \
+    fipsd_ustack_stop_test fipsd_ustack_orphan_test fipsd_ustack_backpressure_timer_test \
+    fipsd_ustack_backpressure_test fipsd_ustack_loss_test fipsd_ustack_isn_test \
+    fipsd_ustack_reorder_test fipsd_ustack_orphan_loss_test fipsd_ustack_pending_fin_test \
+    fipsd_ustack_rack_tlp_test fipsd_ustack_syn_backoff_test fipsd_ustack_queued_ack_test \
+    fipsd_ustack_late_acks_test fipsd_control_test fipsd_control_cancel_test fipsd_control_replies_test
+ctest --test-dir "$b" --output-on-failure -R '^Fipsd(Ustack|Control(Capacity|Cancel|Replies)?Test$)'
+```
+
+No version bump: instrumentation is test-only.

@@ -59,6 +59,32 @@ set_tests_properties(FipsdUstackLossRecoveryTest PROPERTIES TIMEOUT 300
 fipsd_unit_test(fipsd_ustack_perf perf_ustack.c)
 target_link_libraries(fipsd_ustack_perf PRIVATE Threads::Threads)
 set_target_properties(fipsd_ustack_perf PROPERTIES EXCLUDE_FROM_ALL TRUE)
+if(NOT WIN32)
+  option(FIPSD_USTACK_PERF_COUNT_ALLOC "Count bridge and lwIP allocations in fipsd_ustack_perf" ON)
+  if(FIPSD_USTACK_PERF_COUNT_ALLOC)
+    # Replace just these archive members in the benchmark executable. The
+    # daemon, libfipsnode and other tests still link the original objects.
+    add_library(fipsd_ustack_perf_bridge OBJECT EXCLUDE_FROM_ALL
+      ../src/ustack/stack.c ../src/ustack/stream.c)
+    target_link_libraries(fipsd_ustack_perf_bridge PRIVATE fipsd_lib fipsd_lwip)
+    set_target_properties(fipsd_ustack_perf_bridge PROPERTIES
+      C_STANDARD 11 C_STANDARD_REQUIRED YES C_EXTENSIONS NO)
+    apply_warnings(fipsd_ustack_perf_bridge)
+    target_compile_definitions(fipsd_ustack_perf_bridge PRIVATE
+      malloc=perf_bridge_malloc calloc=perf_bridge_calloc)
+
+    add_library(fipsd_ustack_perf_lwip_mem OBJECT EXCLUDE_FROM_ALL
+      ../../third_party/lwip/src/core/mem.c)
+    target_link_libraries(fipsd_ustack_perf_lwip_mem PRIVATE fipsd_lwip)
+    set_target_properties(fipsd_ustack_perf_lwip_mem PROPERTIES
+      C_STANDARD 11 C_EXTENSIONS YES POSITION_INDEPENDENT_CODE ON)
+    target_compile_options(fipsd_ustack_perf_lwip_mem PRIVATE -w -fno-common)
+    target_compile_definitions(fipsd_ustack_perf_lwip_mem PRIVATE malloc=perf_lwip_malloc)
+    target_sources(fipsd_ustack_perf PRIVATE $<TARGET_OBJECTS:fipsd_ustack_perf_bridge>
+      $<TARGET_OBJECTS:fipsd_ustack_perf_lwip_mem>)
+    target_compile_definitions(fipsd_ustack_perf PRIVATE FIPSD_USTACK_PERF_COUNT_ALLOC=1)
+  endif()
+endif()
 # RFC 6528 initial sequence numbers (nostrc-nkmdx): the hook's clock and key,
 # and the SYNs lwIP sends.
 fipsd_unit_test(fipsd_ustack_isn_test test_ustack_isn.c)

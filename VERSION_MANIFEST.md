@@ -2201,6 +2201,9 @@ correction replaces implementation-specific static/sysroot output assertions
 with a compiled/runnable SDK-archives + shared-external-library consumer. Shipped
 metadata, headers, libraries and ABI policy are unchanged.
 
+nostrc-tbx2a: fipsd and libfipsnode remain **0.2.0**, no bump. The opt-in
+userspace TCP benchmark and its documentation do not change shipped artifacts.
+
 Merge reconciliation: retain origin/master's installed SDK versions, panels
 0.1.2 and Control1 client 0.1.0; fold the local bug-lane changes into those
 unreleased versions. Grotto remains 0.1.3-alpha1 and its Debian runtime
