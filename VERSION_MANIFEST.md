@@ -1,4 +1,4 @@
-nostrc-r4kw7: MINOR-class additive control-protocol functionality folded into fipsd 0.2.0 Unreleased. `wait_peer` reports peer readiness or a normal timeout from published snapshots without polling. Existing commands and framing are unchanged; no libfipsnode API or ABI change, version bump, or tag.
+nostrc-r4kw7: MINOR-class additive control-protocol functionality folded into fipsd 0.2.0 Unreleased. `wait_peer` reports peer readiness or a normal timeout from published snapshots without polling. It is a C-only extension, not an upstream FIPS command: upstream (pinned `6aa80504`) answers `unknown command: wait_peer`, so clients must keep a polling fallback. Existing commands and framing are unchanged; no libfipsnode API or ABI change, version bump, or tag.
 
 nostrc-jb8gx: Groundhog stays 0.15.0. Store schema 19 adds an index for bounded MLS departure reads; existing rows migrate in place. Builds that support only schema 18 cannot reopen the upgraded store.
 
