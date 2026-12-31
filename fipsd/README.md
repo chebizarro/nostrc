@@ -1613,8 +1613,10 @@ claim that upstream constructs a node without an identity. Once a node owner
 supplies a real identity, even its `created` state is reportable. History uses
 `fips_stats_series_walk`: **all NaN and +/-infinity values become JSON null**.
 
-One C-only diagnostic is answered beside them, before and after the node
-attaches: `sched_stats` (`nostrc-u19cz.23`) returns libgo's placement and
+Two C-only commands are answered beside them; neither is in upstream's
+catalog, where each is an `unknown command`. `wait_peer` is described in
+[Waiting for peer readiness](#waiting-for-peer-readiness-nostrc-r4kw7). The
+C-only diagnostic is answered before and after the node attaches: `sched_stats` (`nostrc-u19cz.23`) returns libgo's placement and
 wake statistics (see `libgo/fiber/README.md`, "Placement and wake
 statistics") when the daemon started with `GOF_SCHED_STATS=1`, and the error
 `scheduler statistics are off (start fipsd with GOF_SCHED_STATS=1)`
@@ -1625,7 +1627,8 @@ shutdown also writes the current window's statistics to stderr.
 
 ### Waiting for peer readiness (`nostrc-r4kw7`)
 
-`wait_peer` is a fipsd extension to the control protocol. Send one JSON line
+`wait_peer` is a C-only fipsd extension to the control protocol; it is not
+in upstream's command catalog. Send one JSON line
 with `command: "wait_peer"` and `params` containing an `npub` and a required
 non-negative integer `timeout_ms`. Zero checks the current snapshot without
 waiting. Longer waits are capped at 4500 ms, leaving room in the 5-second
@@ -1644,7 +1647,8 @@ Expiry also succeeds at the protocol level, for example
 `last_state` is the last state observed by the request, not a promise that it
 will persist. Invalid parameters or exceeding the 16 concurrent pending waits
 return an error. Shutdown cancels pending waits and may close the socket before
-a reply is delivered. Older daemons reject `wait_peer` as an unknown command.
+a reply is delivered. Older fipsd daemons and the upstream Rust daemon reject `wait_peer` as an
+unknown command, so clients keep a bounded polling fallback for that reply.
 
 ### Control verification
 

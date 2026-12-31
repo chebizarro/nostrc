@@ -1,4 +1,4 @@
-nostrc-r4kw7: MINOR-class additive control-protocol functionality folded into fipsd 0.2.0 Unreleased. `wait_peer` reports peer readiness or a normal timeout from published snapshots without polling. Existing commands and framing are unchanged; no libfipsnode API or ABI change, version bump, or tag.
+nostrc-r4kw7: MINOR-class additive control-protocol functionality folded into fipsd 0.2.0 Unreleased. `wait_peer` reports peer readiness or a normal timeout from published snapshots without polling. It is a C-only extension, not an upstream FIPS command: upstream (pinned `6aa80504`) answers `unknown command: wait_peer`, so clients must keep a polling fallback. Existing commands and framing are unchanged; no libfipsnode API or ABI change, version bump, or tag.
 
 nostrc-v8dq3: libnostr stays 2.7.0 Unreleased. PATCH-class performance improvement folds into the unreleased minor: SimplePool skips collector ID computation when deduplication is off, and reuses the canonical ID for deliveries that passed relay validation. Injected events still have their ID computed when deduplicating. No public API, ABI, wire or validation change.
 
